@@ -464,7 +464,10 @@
     var weeks = aggregateByWeek(items);
     var weekKeys = weekRange(items);
     var thisWeek = weekKey(new Date());
-    var lastWeek = weekKeys[weekKeys.indexOf(thisWeek) - 1] || weekKeys[weekKeys.length - 2];
+    // Calendar week before this one, whether or not either week has receipts yet
+    var lastWeekDay = new Date();
+    lastWeekDay.setDate(lastWeekDay.getDate() - 7);
+    var lastWeek = weekKey(lastWeekDay);
 
     var thisTotal = (weeks[thisWeek] || { total: 0 }).total;
     var lastTotal = (weeks[lastWeek] || { total: 0 }).total;
