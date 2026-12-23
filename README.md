@@ -52,6 +52,7 @@ Drop a photo of any receipt into a Claude chat each week — Claude will OCR it,
 How the numbers work:
 
 - A **price move** compares the last price paid with the median of earlier prices at the same store. It needs three purchase dates, one of them in the last 90 days. BOGO lines and packs priced by weight are left out.
+- **Store comparisons** use the median price at each store, converted to a price per pound with the sizes in `pack-sizes.js`. Add a line there for a new item.
 - **Weeks with no receipt** are left out of the weekly average.
 - Spend totals include tax. Category and item totals do not.
 
