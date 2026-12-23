@@ -25,6 +25,7 @@
   var LS_RANGE = 'grocery_tracker_range';
   var LS_DATA = 'grocery_tracker_data';
   var LS_LAST_PULL = 'grocery_tracker_last_pull';
+  var LS_LIST = 'grocery_tracker_list';
 
   // ----- DOM helpers --------------------------------------------------------
   function $(sel, root) { return (root || document).querySelector(sel); }
@@ -410,25 +411,6 @@
     });
   }
 
-  // Items bought on a steady rhythm that are due, or due within a week.
-  function restockList(items) {
-    var today = startOfToday();
-    var groups = groupBy(items.filter(function (li) { return parseDate(li.date); }), function (li) { return li.normalized_name; });
-    return Object.keys(groups).map(function (name) {
-      var lines = groups[name].slice().sort(byDate);
-      var dates = Object.keys(groupBy(lines, function (li) { return weekdayKey(li.date); })).sort().map(parseDate);
-      if (dates.length < 4) return null;
-      var gaps = dates.slice(1).map(function (d, i) { return daysBetween(dates[i], d); });
-      var gap = Math.round(median(gaps));
-      var since = daysBetween(dates[dates.length - 1], today);
-      var last = lines[lines.length - 1];
-      return { name: name, gap: gap, since: since, due: gap - since, times: dates.length, store: last.store };
-    }).filter(function (r) {
-      // Past two cycles it has probably been dropped, not forgotten.
-      return r && r.due <= 7 && r.since <= r.gap * 2;
-    }).sort(function (a, b) { return b.times - a.times; });
-  }
-
   // ----- Views --------------------------------------------------------------
   function setView(view) {
     state.view = view;
@@ -446,7 +428,7 @@
     clearNode(main);
     if (!state.data) { main.appendChild(renderEmptyShell()); return; }
     if (!(state.data.receipts || []).length) { main.appendChild(renderEmptyShell()); return; }
-    var views = { dashboard: renderDashboard, stores: renderStores, categories: renderCategories, items: renderItems, receipts: renderReceipts };
+    var views = { dashboard: renderDashboard, list: renderList, stores: renderStores, categories: renderCategories, items: renderItems, receipts: renderReceipts };
     main.appendChild((views[state.view] || renderDashboard)());
   }
 
@@ -571,7 +553,7 @@
       card('Weekly spend', 'Sunday to Saturday, tax included', weeklyChart(receipts)),
       el('div', { class: 'grid-2' }, [
         card('Price moves', 'Last price paid vs. your usual price at the same store', priceMoveList(moves)),
-        card('Probably running low', 'Based on how often you buy it', restockTable(restockList(items)))
+        card('Next grocery list', 'Based on what you usually buy', listCard())
       ]),
       el('div', { class: 'grid-2' }, [
         card('Where it goes', 'By category, before tax', cats.length ? barList(top) : emptyNote('No receipts in this period.')),
@@ -710,14 +692,192 @@
     ]);
   }
 
-  function restockTable(rows) {
-    if (!rows.length) return emptyNote('Nothing looks due this week.');
-    return el('div', { class: 'restock' }, rows.slice(0, 10).map(function (r) {
-      return el('button', { type: 'button', class: 'move', onClick: function () { openItem(r.name); } }, [
-        el('span', { class: 'move-name' }, [r.name, el('small', null, 'Every ' + plural(r.gap, 'day') + ', last from ' + r.store)]),
-        el('span', { class: 'move-price' }, [r.since + ' days ago', el('small', null, r.due < 0 ? plural(-r.due, 'day') + ' past due' : r.due === 0 ? 'due today' : 'due in ' + plural(r.due, 'day'))])
+  // ----- Grocery list -------------------------------------------------------
+  // lists.js works out what to suggest. Ticks, removals and added items live in
+  // this browser, per store, until a newer receipt from that store arrives.
+  function groceryLists() {
+    return GroceryLists.build(getLineItems().filter(function (l) { return parseDate(l.date); }).map(function (l) {
+      l.date = weekdayKey(l.date);
+      return l;
+    }), weekdayKey(new Date()));
+  }
+
+  function loadListEdits(lists) {
+    var saved;
+    try { saved = JSON.parse(localStorage.getItem(LS_LIST)); } catch (_) { saved = null; }
+    saved = saved || {};
+    var edits = {};
+    lists.forEach(function (s) {
+      var e = saved[s.store] || { got: {}, removed: {}, added: [], own: [] };
+      if (e.after && e.after !== s.lastVisit) {
+        // That trip is done. Keep only hand-written items that were never ticked.
+        e = { got: {}, removed: {}, added: [], own: e.own.filter(function (n) { return !e.got[n]; }) };
+      }
+      e.after = s.lastVisit;
+      edits[s.store] = e;
+    });
+    return edits;
+  }
+  function saveListEdits(edits) {
+    try { localStorage.setItem(LS_LIST, JSON.stringify(edits)); } catch (_) {}
+  }
+
+  // The list as it stands: suggestions, minus removals, plus anything added.
+  function currentList(s, e) {
+    var on = s.likely.concat(s.possible.filter(function (i) { return e.added.indexOf(i.name) >= 0; }))
+      .filter(function (i) { return !e.removed[i.name]; });
+    var own = e.own.map(function (n) { return { name: n, own: true }; });
+    var maybe = s.possible.filter(function (i) { return e.added.indexOf(i.name) < 0; });
+    return { on: on.concat(own), maybe: maybe };
+  }
+
+  function qtyText(i) {
+    return i.own ? '' : i.unit === 'lb' ? fmtNum(i.qty, 1) + ' lb' : i.qty > 1 ? '× ' + i.qty : '';
+  }
+  function whyText(i) {
+    var same = i.product.toLowerCase() === i.name.toLowerCase();
+    return (same ? '' : i.product + ' · ') + i.hits + ' of last ' + i.of + ' trips · bought ' + shortDate(i.lastDate);
+  }
+
+  // Another store on this page that usually charges at least 10% less by weight
+  // or count for the same product. Needs a known size at both (pack-sizes.js).
+  function cheaperStore(i, series, stores) {
+    var prices = series.filter(function (s) { return s.name === i.product && stores.indexOf(s.store) >= 0; })
+      .map(storePrice).filter(function (p) { return p.basis; });
+    var here = prices.filter(function (p) { return p.store === i.store; })[0];
+    if (!here) return null;
+    var best = prices.filter(function (p) { return p.basis === here.basis; }).sort(function (a, b) { return a.per - b.per; })[0];
+    return best.store !== i.store && best.per <= here.per * 0.9 ? best.store : null;
+  }
+
+  function cheaperNote(i) {
+    return i.cheaper ? el('small', { class: 'cheaper' }, 'Usually cheaper at ' + i.cheaper + ' for the amount you get') : null;
+  }
+
+  function listAsText(lists, edits) {
+    return lists.map(function (s) {
+      var e = edits[s.store];
+      var left = currentList(s, e).on.filter(function (i) { return !e.got[i.name]; });
+      return left.length ? s.store + '\n' + left.map(function (i) { return '- ' + i.name + (qtyText(i) ? ' ' + qtyText(i) : ''); }).join('\n') : '';
+    }).filter(Boolean).join('\n\n');
+  }
+
+  function shareList(lists, edits) {
+    var text = listAsText(lists, edits);
+    if (!text) { toast('Nothing left on the list.'); return; }
+    if (navigator.share && window.matchMedia('(pointer: coarse)').matches) {
+      navigator.share({ title: 'Grocery list', text: text }).catch(function () {});
+      return;
+    }
+    navigator.clipboard.writeText(text)
+      .then(function () { toast('List copied.', 'success'); })
+      .catch(function () { toast('This browser would not copy the list.', 'error'); });
+  }
+
+  function renderList() {
+    var lists = groceryLists();
+    var edits = loadListEdits(lists);
+    var series = priceSeries(getLineItems());
+    var names = lists.map(function (s) { return s.store; });
+    lists.forEach(function (s) {
+      s.likely.concat(s.possible).forEach(function (i) { i.cheaper = cheaperStore(i, series, names); });
+    });
+    var wrap = el('div', { class: 'grid-2 even' });
+    function save() { saveListEdits(edits); }
+    function draw() {
+      save();
+      clearNode(wrap);
+      lists.forEach(function (s) { wrap.appendChild(storeList(s, edits[s.store], save, draw)); });
+    }
+    draw();
+    return el('div', null, [
+      viewHeader('Grocery list', 'What you usually buy on each trip and haven’t just bought.',
+        lists.length ? el('button', { type: 'button', class: 'btn-primary', onClick: function () { shareList(lists, edits); } }, 'Share list') : null),
+      lists.length ? wrap : emptyNote('A store gets a list once you have five trips there.')
+    ]);
+  }
+
+  function storeList(s, e, save, redraw) {
+    var now = currentList(s, e);
+    var sub = el('div', { class: 'card-sub' });
+    function count() {
+      var left = now.on.filter(function (i) { return !e.got[i.name]; });
+      sub.textContent = left.length
+        ? left.length + ' to get, about ' + fmtUSD(sum(left, function (i) { return i.cost || 0; }), { minF: 0, maxF: 0 }) + ' before tax'
+        : 'All done';
+    }
+    count();
+
+    var rows = now.on.map(function (i) {
+      var box = el('input', { type: 'checkbox' });
+      box.checked = !!e.got[i.name];
+      var row = el('div', { class: 'list-row' + (box.checked ? ' got' : '') }, [
+        el('label', null, [
+          box,
+          el('span', { class: 'move-name' }, [i.name, qtyText(i) ? el('b', null, ' ' + qtyText(i)) : null, el('small', null, i.own ? 'Added by you' : whyText(i)), cheaperNote(i)]),
+          el('span', { class: 'move-price' }, i.own ? '' : fmtUSD(i.cost))
+        ]),
+        el('button', { type: 'button', class: 'list-x', 'aria-label': 'Remove ' + i.name, onClick: function () {
+          var a = e.added.indexOf(i.name);
+          delete e.got[i.name];
+          if (i.own) e.own.splice(e.own.indexOf(i.name), 1);
+          else if (a >= 0) e.added.splice(a, 1);
+          else e.removed[i.name] = true;
+          redraw();
+        } }, '×')
       ]);
-    }));
+      box.addEventListener('change', function () {
+        if (box.checked) e.got[i.name] = true; else delete e.got[i.name];
+        row.classList.toggle('got', box.checked);
+        save();
+        count();
+      });
+      return row;
+    });
+
+    var input = el('input', { type: 'text', placeholder: 'Add an item', 'aria-label': 'Add an item to the ' + s.store + ' list' });
+    var form = el('form', { class: 'list-add', onSubmit: function (ev) {
+      ev.preventDefault();
+      var n = input.value.trim();
+      if (!n) return;
+      var taken = now.on.some(function (i) { return i.name.toLowerCase() === n.toLowerCase(); });
+      if (taken) { toast(n + ' is already on the list.'); return; }
+      e.own.push(n);
+      redraw();
+    } }, [input, el('button', { type: 'submit' }, 'Add')]);
+
+    var gone = Object.keys(e.removed).length;
+    return el('section', { class: 'card' }, [
+      el('div', { class: 'card-header' }, [el('h2', { class: 'card-title' }, s.store), sub])
+    ].concat(rows, [
+      form,
+      gone ? el('button', { type: 'button', class: 'link', onClick: function () { e.removed = {}; redraw(); } }, 'Put back ' + plural(gone, 'removed item')) : null,
+      now.maybe.length ? el('h3', { class: 'sub-title' }, 'Check at home first') : null
+    ], now.maybe.map(function (i) {
+      return el('div', { class: 'list-row maybe' }, [
+        el('span', { class: 'move-name' }, [i.name, el('small', null, whyText(i)), cheaperNote(i)]),
+        el('button', { type: 'button', 'aria-label': 'Add ' + i.name, onClick: function () { e.added.push(i.name); redraw(); } }, 'Add')
+      ]);
+    })));
+  }
+
+  // Dashboard summary of the same list, so the two never disagree.
+  function listCard() {
+    var lists = groceryLists();
+    var edits = loadListEdits(lists);
+    var rows = lists.map(function (s) {
+      var e = edits[s.store];
+      return { store: s.store, left: currentList(s, e).on.filter(function (i) { return !e.got[i.name]; }) };
+    }).filter(function (r) { return r.left.length; });
+    return el('div', null, rows.map(function (r) {
+      return el('div', { class: 'list-summary' }, [
+        el('strong', null, [el('i', { class: 'store-dot', style: 'background:' + storeColor(r.store) }), r.store]),
+        el('p', null, r.left.map(function (i) { return i.name; }).join(', '))
+      ]);
+    }).concat([
+      rows.length ? null : emptyNote('Nothing on the list right now.'),
+      el('button', { type: 'button', class: 'btn-primary', onClick: function () { setView('list'); } }, 'Open the list')
+    ]));
   }
 
   // ----- Stores -------------------------------------------------------------
