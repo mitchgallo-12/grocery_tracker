@@ -2,7 +2,7 @@
 
 This is a personal weekly grocery dashboard that uses a Google Sheet as its database and a static GitHub Pages site as its UI. Receipts get OCR'd in your Claude chat each week and posted into the Sheet via an Apps Script web-app endpoint. The dashboard pulls from that same endpoint.
 
-There is no automatic background sync. The dashboard has a **Pull** button you click whenever you want to refresh.
+There is no automatic background sync. The dashboard has a **Refresh** button you click whenever you want to refresh.
 
 ## What you'll set up (about 15 minutes, once)
 
@@ -83,9 +83,9 @@ This is what gives the dashboard an HTTPS URL to call.
 ## Step 6 — Connect the dashboard
 
 1. Open your dashboard URL in any browser.
-2. In the sidebar, click **Sync** (or the **Pull** button on first run).
+2. Click the sync status next to the **Refresh** button (or **Refresh** itself on first run).
 3. Paste the Apps Script Web app URL. Click **Save**.
-4. The dashboard does its first Pull automatically.
+4. The dashboard loads your data automatically.
 
 The browser remembers the URL in `localStorage`, so you only do this once per device.
 
@@ -98,7 +98,7 @@ Each week, drop a receipt photo into your Claude chat and say something like *"a
 3. Call the Apps Script `appendReceipt` op to write the receipt and line items to your Sheet.
 4. Tell you what I added so you can verify.
 
-Then in the dashboard, click **Pull** to refresh.
+Then in the dashboard, click **Refresh**.
 
 ## Editing directly in the Sheet
 
