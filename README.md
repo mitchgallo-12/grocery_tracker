@@ -24,6 +24,7 @@ A personal weekly grocery dashboard. Receipts go in via Claude OCR each week; da
 | `Code.gs` | Apps Script backend — paste into the Sheet's bound script |
 | `index.html` | Thin dashboard shell |
 | `styles.css` | Personal Design System styling |
+| `lists.js` | Works out the grocery list from past receipts (no page code) |
 | `app.js` | Dashboard logic (state, sync, views, charts) |
 | `SETUP.md` | One-time setup instructions |
 | `README.md` | This file |
@@ -43,7 +44,8 @@ Drop a photo of any receipt into a Claude chat each week — Claude will OCR it,
 
 ## Dashboard views
 
-- **Dashboard** — spend for the last 30 or 90 days against the period before, weekly spend by store, price moves, items that look due, categories and stores
+- **Dashboard** — spend for the last 30 or 90 days against the period before, weekly spend by store, price moves, the next grocery list, categories and stores
+- **List** — a checklist per store with usual quantity and expected cost; tick, remove, add and share
 - **Stores** — top categories and items per store, plus the same item's price at different stores
 - **Categories** — share of spend, with the items behind each category
 - **Items** — searchable list with a price history chart per item
@@ -53,6 +55,7 @@ How the numbers work:
 
 - A **price move** compares the last price paid with the median of earlier prices at the same store. It needs three purchase dates, one of them in the last 90 days. BOGO lines and packs priced by weight are left out.
 - **Weeks with no receipt** are left out of the weekly average.
+- The **grocery list** looks at the last 10 trips to each store, with newer trips counting more. An item is listed when it was in at least 40% of them and hasn't just been bought. Items at 25%, and household goods that are due by time, go under "Check at home first". Similar products count as one item (any eggs are "Eggs"); edit `NEEDS` in `lists.js` to change that. Ticks and edits stay in the browser and clear when a newer receipt from that store arrives.
 - Spend totals include tax. Category and item totals do not.
 
 ## Stack notes
