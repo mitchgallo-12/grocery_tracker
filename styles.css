@@ -289,6 +289,7 @@ input:focus, select:focus, textarea:focus {
 .list-row .move-name { flex: 1; min-width: 0; }
 .list-row b { font-weight: 500; color: var(--brackish); }
 .list-row small { display: block; font-size: 13px; color: var(--warm-stone); }
+.list-row .cheaper { color: var(--success); }
 .list-row.got .move-name, .list-row.got .move-price { opacity: 0.55; text-decoration: line-through; }
 .list-row.maybe { min-height: 58px; padding: 6px 0; }
 .list-x { flex: none; width: 40px; height: 44px; padding: 0; border: 0; background: none; font-size: 20px; color: var(--warm-stone); }

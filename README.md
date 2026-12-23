@@ -54,6 +54,7 @@ Drop a photo of any receipt into a Claude chat each week — Claude will OCR it,
 How the numbers work:
 
 - A **price move** compares the last price paid with the median of earlier prices at the same store. It needs three purchase dates, one of them in the last 90 days. BOGO lines and packs priced by weight are left out.
+- **Store comparisons** use the median price at each store, converted to a price per pound with the sizes in `pack-sizes.js`. Add a line there for a new item.
 - **Weeks with no receipt** are left out of the weekly average.
 - The **grocery list** looks at the last 10 trips to each store, with newer trips counting more. An item is listed when it was in at least 40% of them and hasn't just been bought. Items at 25%, and household goods that are due by time, go under "Check at home first". Similar products count as one item (any eggs are "Eggs"); edit `NEEDS` in `lists.js` to change that. Ticks and edits stay in the browser and clear when a newer receipt from that store arrives.
 - Spend totals include tax. Category and item totals do not.

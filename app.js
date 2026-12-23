@@ -736,7 +736,22 @@
   }
   function whyText(i) {
     var same = i.product.toLowerCase() === i.name.toLowerCase();
-    return (same ? '' : 'Last time: ' + i.product + ' · ') + i.hits + ' of your last ' + i.of + ' trips · bought ' + shortDate(i.lastDate);
+    return (same ? '' : i.product + ' · ') + i.hits + ' of last ' + i.of + ' trips · bought ' + shortDate(i.lastDate);
+  }
+
+  // Another store on this page that usually charges at least 10% less by weight
+  // or count for the same product. Needs a known size at both (pack-sizes.js).
+  function cheaperStore(i, series, stores) {
+    var prices = series.filter(function (s) { return s.name === i.product && stores.indexOf(s.store) >= 0; })
+      .map(storePrice).filter(function (p) { return p.basis; });
+    var here = prices.filter(function (p) { return p.store === i.store; })[0];
+    if (!here) return null;
+    var best = prices.filter(function (p) { return p.basis === here.basis; }).sort(function (a, b) { return a.per - b.per; })[0];
+    return best.store !== i.store && best.per <= here.per * 0.9 ? best.store : null;
+  }
+
+  function cheaperNote(i) {
+    return i.cheaper ? el('small', { class: 'cheaper' }, 'Usually cheaper at ' + i.cheaper + ' for the amount you get') : null;
   }
 
   function listAsText(lists, edits) {
@@ -762,6 +777,11 @@
   function renderList() {
     var lists = groceryLists();
     var edits = loadListEdits(lists);
+    var series = priceSeries(getLineItems());
+    var names = lists.map(function (s) { return s.store; });
+    lists.forEach(function (s) {
+      s.likely.concat(s.possible).forEach(function (i) { i.cheaper = cheaperStore(i, series, names); });
+    });
     var wrap = el('div', { class: 'grid-2 even' });
     function save() { saveListEdits(edits); }
     function draw() {
@@ -794,7 +814,7 @@
       var row = el('div', { class: 'list-row' + (box.checked ? ' got' : '') }, [
         el('label', null, [
           box,
-          el('span', { class: 'move-name' }, [i.name, qtyText(i) ? el('b', null, ' ' + qtyText(i)) : null, el('small', null, i.own ? 'Added by you' : whyText(i))]),
+          el('span', { class: 'move-name' }, [i.name, qtyText(i) ? el('b', null, ' ' + qtyText(i)) : null, el('small', null, i.own ? 'Added by you' : whyText(i)), cheaperNote(i)]),
           el('span', { class: 'move-price' }, i.own ? '' : fmtUSD(i.cost))
         ]),
         el('button', { type: 'button', class: 'list-x', 'aria-label': 'Remove ' + i.name, onClick: function () {
@@ -835,7 +855,7 @@
       now.maybe.length ? el('h3', { class: 'sub-title' }, 'Check at home first') : null
     ], now.maybe.map(function (i) {
       return el('div', { class: 'list-row maybe' }, [
-        el('span', { class: 'move-name' }, [i.name, el('small', null, whyText(i))]),
+        el('span', { class: 'move-name' }, [i.name, el('small', null, whyText(i)), cheaperNote(i)]),
         el('button', { type: 'button', 'aria-label': 'Add ' + i.name, onClick: function () { e.added.push(i.name); redraw(); } }, 'Add')
       ]);
     })));
@@ -893,7 +913,7 @@
       rare.length ? card('Occasional stores', null, barList(rare.map(function (n) {
         return { name: n, value: sum(trips[n], paid), color: storeColor(n), note: plural(trips[n].length, 'trip') };
       }))) : null,
-      card('Same item, different store', 'Latest price paid at each', compareTable(items))
+      card('Same item, different store', 'Your usual price at each store, by the pound', compareTable(items))
     ]);
   }
 
@@ -901,35 +921,67 @@
     return el('button', { type: 'button', class: 'link', onClick: function () { openItem(name); } }, name);
   }
 
+  function sizeText(size) {
+    if (size.ct) return size.ct + ' ct';
+    return size.oz >= 32 && size.oz % 4 === 0 ? size.oz / 16 + ' lb' : size.oz + ' oz';
+  }
+
+  // One store's usual price for an item, brought to a common measure (per pound
+  // or per piece) when the pack size is known. See pack-sizes.js.
+  function storePrice(s) {
+    var size = s.unit === 'lb' ? null : ((window.PACK_SIZES || {})[s.name] || {})[s.store];
+    var price = median(s.points.map(function (p) { return p.price; }));
+    return {
+      store: s.store, spent: s.spent, size: size, price: price, unit: s.unit,
+      basis: s.unit === 'lb' || (size && size.oz) ? 'lb' : size ? 'each' : null,
+      per: s.unit === 'lb' ? price : size ? price / (size.oz ? size.oz / 16 : size.ct) : null
+    };
+  }
+
   function compareTable(items) {
     var groups = groupBy(priceSeries(items), function (s) { return s.name; });
-    var rows = Object.keys(groups).map(function (n) {
+    var fair = [], missing = [];
+    Object.keys(groups).forEach(function (n) {
       // keep the most-bought unit for each store
       var stores = groupBy(groups[n], function (s) { return s.store; });
-      var list = Object.keys(stores).map(function (s) {
-        return stores[s].sort(function (a, b) { return b.points.length - a.points.length; })[0];
+      var list = Object.keys(stores).map(function (k) {
+        return storePrice(stores[k].sort(function (a, b) { return b.points.length - a.points.length; })[0]);
       });
-      list.forEach(function (s) { s.latest = s.points[s.points.length - 1].price; });
-      list.sort(function (a, b) { return a.latest - b.latest; });
-      return { name: n, list: list, fair: list.every(function (s) { return s.unit === 'lb'; }), spent: sum(list, function (s) { return s.spent; }) };
-    }).filter(function (r) { return r.list.length > 1; })
-      .sort(function (a, b) { return (b.fair - a.fair) || (b.spent - a.spent); });
-    if (!rows.length) return emptyNote('Buy the same item at two stores to compare it here.');
+      if (list.length < 2) return;
+      var known = list.filter(function (p) { return p.basis && p.basis === (list.filter(function (q) { return q.basis; })[0] || {}).basis; });
+      var unknown = list.filter(function (p) { return known.indexOf(p) < 0; });
+      if (known.length > 1) {
+        known.sort(function (a, b) { return a.per - b.per; });
+        fair.push({ name: n, list: known, spent: sum(list, function (p) { return p.spent; }) });
+      }
+      if (unknown.length) missing.push(n + ' (' + unknown.map(function (p) { return p.store; }).join(', ') + ')');
+    });
+    if (!fair.length && !missing.length) return emptyNote('Buy the same item at two stores to compare it here.');
+    fair.sort(function (a, b) { return b.spent - a.spent; });
     return el('div', null, [
       el('table', { class: 'data compact' }, [
-        el('thead', null, el('tr', null, [el('th', null, 'Item'), el('th', null, 'Prices'), el('th', null, 'Cheaper')])),
-        el('tbody', null, rows.map(function (r) {
+        el('thead', null, el('tr', null, [el('th', null, 'Item'), el('th', null, 'Usual price'), el('th', null, 'Cheaper')])),
+        el('tbody', null, fair.map(function (r) {
           var lo = r.list[0], hi = r.list[r.list.length - 1];
+          var gap = Math.round((1 - lo.per / hi.per) * 100);
+          var assumed = r.list.some(function (p) { return p.size && p.size.from === 'typical'; });
           return el('tr', null, [
             el('td', null, itemLink(r.name)),
-            el('td', null, r.list.map(function (s) { return el('div', { class: 'price-line' }, [s.store + ' ' + priceText(s.latest, s.unit), el('span', { class: 'muted' }, ' ' + shortDate(s.points[s.points.length - 1].date))]); })),
-            el('td', null, r.fair
-              ? (lo.latest < hi.latest ? lo.store + ' by ' + Math.round((1 - lo.latest / hi.latest) * 100) + '%' : 'Same')
-              : el('span', { class: 'muted' }, 'Pack sizes may differ'))
+            el('td', null, r.list.map(function (p) {
+              return el('div', { class: 'price-line' }, [
+                p.store + ' ' + fmtUSD(p.per) + (p.basis === 'lb' ? '/lb' : ' each'),
+                p.size ? el('span', { class: 'muted' }, ' ' + fmtUSD(p.price) + ' for ' + sizeText(p.size)) : null
+              ]);
+            })),
+            el('td', null, [
+              gap < 3 ? 'About the same' : lo.store + ' by ' + gap + '%',
+              assumed ? el('div', { class: 'muted' }, 'size assumed') : null
+            ])
           ]);
         }))
       ]),
-      el('p', { class: 'card-foot' }, 'Only items sold by the pound can be compared fairly today. The rest need a pack size in the Sheet.')
+      el('p', { class: 'card-foot' }, 'Free BOGO items are not counted, so a BOGO week can beat the usual price.'),
+      missing.length ? el('p', { class: 'card-foot' }, 'Still need a pack size: ' + missing.join('; ') + '.') : null
     ]);
   }
 
