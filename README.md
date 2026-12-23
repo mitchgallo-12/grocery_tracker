@@ -15,7 +15,7 @@ A personal weekly grocery dashboard. Receipts go in via Claude OCR each week; da
 
 - **Google Sheet** — source of truth. Tabs: `Receipts`, `LineItems`, `ItemAliases`, `Categories`, `FlaggedRows`, `Meta`.
 - **Apps Script (`Code.gs`)** — bound to the Sheet, exposes `doGet` (read all) and `doPost` (mutate ops: appendReceipt, flagRow, upsertAlias, etc.) at an HTTPS endpoint.
-- **Dashboard (`index.html` + `styles.css` + `app.js`)** — static, vanilla JS, Chart.js. Calls the Apps Script endpoint over HTTPS.
+- **Dashboard (`index.html` + `styles.css` + `app.js`)** — static, vanilla JS, no libraries. Calls the Apps Script endpoint over HTTPS.
 
 ## Files
 
@@ -39,25 +39,26 @@ See [SETUP.md](./SETUP.md) for the full one-time setup. Roughly:
 
 ## Adding receipts
 
-Drop a photo of any receipt into a Claude chat each week — Claude will OCR it, normalize item names, and post it to the Sheet via the `appendReceipt` op. Then click **Pull** in the dashboard.
+Drop a photo of any receipt into a Claude chat each week — Claude will OCR it, normalize item names, and post it to the Sheet via the `appendReceipt` op. Then click **Refresh** in the dashboard.
 
 ## Dashboard views
 
-- **Dashboard** — KPI strip, weekly trend (Sun–Sat), category donut, store breakdown, cross-store volatility table, frequently-bought items
-- **Stores** — per-store deep dive: top categories, top items, average prices
-- **Categories** — per-category breakdown with top items
-- **Items** — searchable table of every distinct item (normalized) with min/max/avg prices and stores
-- **Receipts** — most-recent-first list with line-item detail and a flag button per line
+- **Dashboard** — spend for the last 30 or 90 days against the period before, weekly spend by store, price moves, items that look due, categories and stores
+- **Stores** — top categories and items per store, plus the same item's price at different stores
+- **Categories** — share of spend, with the items behind each category
+- **Items** — searchable list with a price history chart per item
+- **Receipts** — grouped by month, with line items and a flag button per line
 
-The **per-unit / per-package** toggle changes how prices are compared:
+How the numbers work:
 
-- **Per unit** uses each line's `unit_price` (price per oz/lb/ea/etc.) — best for comparing Costco's bulk packs against TJ's small packs on the same item.
-- **Per package** uses `line_total / qty` — what you actually paid per package as bought.
+- A **price move** compares the last price paid with the median of earlier prices at the same store. It needs three purchase dates, one of them in the last 90 days. BOGO lines and packs priced by weight are left out.
+- **Weeks with no receipt** are left out of the weekly average.
+- Spend totals include tax. Category and item totals do not.
 
 ## Stack notes
 
 - No build step, no framework.
-- Chart.js loaded from CDN.
+- Charts are plain HTML and SVG drawn by `app.js`.
 - Cormorant Garamond + DM Sans fonts via fontsource CDN.
 - Sync URL stored in `localStorage` per browser — does not get committed to the repo.
 

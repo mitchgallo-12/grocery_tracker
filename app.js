@@ -14,16 +14,17 @@
     syncUrl: null,         // Apps Script /exec URL (from localStorage)
     lastPulledAt: null,
     pulling: false,
-    pricingMode: 'unit',   // 'unit' (per-unit) | 'package' (per-package)
-    expandedItems: {}      // { normalized_name: true } — which item rows are expanded
+    range: '30',           // '30' | '90' | 'all'
+    itemQuery: '',
+    itemScope: 'staples',  // 'staples' | 'all'
+    itemSort: 'spent',
+    openItem: null         // item to show expanded when the Items view opens
   };
 
   var LS_URL = 'grocery_tracker_sync_url';
-  var LS_PRICING = 'grocery_tracker_pricing_mode';
+  var LS_RANGE = 'grocery_tracker_range';
+  var LS_DATA = 'grocery_tracker_data';
   var LS_LAST_PULL = 'grocery_tracker_last_pull';
-
-  // Chart.js instances we create — keep references so we can destroy on re-render
-  var charts = {};
 
   // ----- DOM helpers --------------------------------------------------------
   function $(sel, root) { return (root || document).querySelector(sel); }
@@ -58,13 +59,6 @@
 
   function clearNode(node) { while (node.firstChild) node.removeChild(node.firstChild); }
 
-  function destroyCharts() {
-    Object.keys(charts).forEach(function (k) {
-      try { charts[k].destroy(); } catch (_) {}
-      delete charts[k];
-    });
-  }
-
   // ----- Formatting ---------------------------------------------------------
   function fmtUSD(n, opts) {
     if (n == null || n === '' || isNaN(Number(n))) return '—';
@@ -76,10 +70,6 @@
   function fmtNum(n, digits) {
     if (n == null || n === '' || isNaN(Number(n))) return '—';
     return Number(n).toLocaleString(undefined, { maximumFractionDigits: digits == null ? 2 : digits });
-  }
-  function fmtPct(n, digits) {
-    if (n == null || isNaN(Number(n))) return '—';
-    return (Number(n) * 100).toFixed(digits == null ? 1 : digits) + '%';
   }
   function fmtDate(d) {
     if (!d) return '—';
@@ -141,7 +131,9 @@
   // ----- Sync / API ---------------------------------------------------------
   function loadSettings() {
     state.syncUrl = localStorage.getItem(LS_URL) || null;
-    state.pricingMode = localStorage.getItem(LS_PRICING) || 'unit';
+    state.range = localStorage.getItem(LS_RANGE) || '30';
+    // Show the last pull straight away; init() refreshes it in the background.
+    try { state.data = JSON.parse(localStorage.getItem(LS_DATA)); } catch (_) { state.data = null; }
     state.lastPulledAt = localStorage.getItem(LS_LAST_PULL) || null;
   }
   function saveSyncUrl(url) {
@@ -149,9 +141,9 @@
     if (url) localStorage.setItem(LS_URL, url);
     else localStorage.removeItem(LS_URL);
   }
-  function savePricingMode(m) {
-    state.pricingMode = m;
-    localStorage.setItem(LS_PRICING, m);
+  function saveRange(v) {
+    state.range = v;
+    localStorage.setItem(LS_RANGE, v);
   }
 
   function pull() {
@@ -161,6 +153,7 @@
     }
     state.pulling = true;
     renderSyncStatus();
+    var shown = JSON.stringify(state.data);
     return fetch(state.syncUrl, { method: 'GET', redirect: 'follow' })
       .then(function (r) {
         if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -176,7 +169,7 @@
         state.data = json.data;
         state.lastPulledAt = new Date().toISOString();
         localStorage.setItem(LS_LAST_PULL, state.lastPulledAt);
-        toast('Pulled ' + (state.data.receipts || []).length + ' receipts.', 'success');
+        try { localStorage.setItem(LS_DATA, JSON.stringify(state.data)); } catch (_) {}
       })
       .catch(function (err) {
         toast('Pull failed: ' + err.message, 'error');
@@ -184,7 +177,8 @@
       .then(function () {
         state.pulling = false;
         renderSyncStatus();
-        renderView();
+        // Redraw only for new data, so a background refresh never interrupts typing.
+        if (!state.data || JSON.stringify(state.data) !== shown) renderView();
       });
   }
 
@@ -282,31 +276,10 @@
     });
   }
 
-  // Returns price-per-line — based on pricing mode.
-  // 'unit' = unit_price (price per oz/lb/ea/etc.)
-  // 'package' = line_total / qty (price per package as bought)
+  // Price per pound or per piece.
   function priceFor(li) {
-    if (state.pricingMode === 'unit') {
-      if (li.unit_price) return li.unit_price;
-      if (li.qty > 0) return li.line_total / li.qty;
-      return li.line_total;
-    } else {
-      if (li.qty > 0) return li.line_total / li.qty;
-      return li.line_total;
-    }
-  }
-
-  // Group line items by Sun-Sat week → { weekKey: { total, count, items[] } }
-  function aggregateByWeek(items) {
-    var by = {};
-    items.forEach(function (li) {
-      var k = weekKey(li.date);
-      if (!by[k]) by[k] = { total: 0, count: 0, items: [] };
-      by[k].total += li.line_total;
-      by[k].count += 1;
-      by[k].items.push(li);
-    });
-    return by;
+    if (li.unit_price) return li.unit_price;
+    return li.qty > 0 ? li.line_total / li.qty : li.line_total;
   }
 
   // Sorted list of weeks (oldest → newest) covering the data range
@@ -325,79 +298,6 @@
     return keys;
   }
 
-  // Group by store → { store: { total, trips, items[], topCategories } }
-  function aggregateByStore(items, receipts) {
-    var by = {};
-    items.forEach(function (li) {
-      var s = li.store || 'Unknown';
-      if (!by[s]) by[s] = { store: s, total: 0, items: [], categories: {} };
-      by[s].total += li.line_total;
-      by[s].items.push(li);
-      by[s].categories[li.category] = (by[s].categories[li.category] || 0) + li.line_total;
-    });
-    receipts.forEach(function (r) {
-      var s = r.store || 'Unknown';
-      if (!by[s]) by[s] = { store: s, total: 0, items: [], categories: {} };
-      by[s].trips = (by[s].trips || 0) + 1;
-    });
-    return by;
-  }
-
-  // Group by category → { category: total }
-  function aggregateByCategory(items) {
-    var by = {};
-    items.forEach(function (li) {
-      var c = li.category || 'Other';
-      by[c] = (by[c] || 0) + li.line_total;
-    });
-    return by;
-  }
-
-  // Group by normalized item → { normalized_name: { name, count, totalSpent, prices[], stores{}, lastDate, avgPrice } }
-  function aggregateByItem(items) {
-    var by = {};
-    items.forEach(function (li) {
-      var n = li.normalized_name || li.raw_name || '(unnamed)';
-      if (!by[n]) by[n] = {
-        name: n,
-        count: 0,
-        totalSpent: 0,
-        prices: [],
-        stores: {},
-        lastDate: null,
-        category: li.category
-      };
-      var entry = by[n];
-      entry.count += 1;
-      entry.totalSpent += li.line_total;
-      var p = priceFor(li);
-      entry.prices.push({ date: li.date, store: li.store, price: p, qty: li.qty, unit: li.unit, line_total: li.line_total });
-      entry.stores[li.store] = (entry.stores[li.store] || 0) + 1;
-      var d = parseDate(li.date);
-      if (d && (!entry.lastDate || d > entry.lastDate)) entry.lastDate = d;
-    });
-    Object.keys(by).forEach(function (k) {
-      var e = by[k];
-      // BOGO/promotion lines (recorded as $0 or negative — the "free" half of a
-      // buy-one-get-one, or a netted-out "Promotion" row) are real purchases for
-      // spend totals, but they are not real shelf-price observations. Left in,
-      // they drag minPrice down to $0 or negative and inflate volatility with a
-      // swing that never actually happened at the register. Stats below are
-      // computed only from lines with a genuine positive price; every line
-      // (including $0/negative ones) still appears in e.prices for the
-      // per-purchase history table.
-      var priced = e.prices.filter(function (p) { return p.price > 0.001; });
-      if (!priced.length) priced = e.prices;
-      e.avgPrice = priced.reduce(function (s, p) { return s + p.price; }, 0) / priced.length;
-      e.minPrice = priced.reduce(function (m, p) { return p.price < m ? p.price : m; }, priced[0].price);
-      e.maxPrice = priced.reduce(function (m, p) { return p.price > m ? p.price : m; }, priced[0].price);
-      e.priceRange = e.maxPrice - e.minPrice;
-      e.volatility = e.avgPrice > 0 ? e.priceRange / e.avgPrice : 0;
-      e.storeCount = Object.keys(e.stores).length;
-    });
-    return by;
-  }
-
   // ----- Sync status (sidebar) ---------------------------------------------
   function renderSyncStatus() {
     var status = $('#sync-status');
@@ -405,753 +305,732 @@
     var btn = $('#pull-btn');
     if (!state.syncUrl) {
       status.textContent = 'Not configured';
-      last.textContent = 'Click sync settings →';
+      last.textContent = '';
     } else if (state.pulling) {
-      status.textContent = 'Pulling…';
+      status.textContent = 'Refreshing…';
       last.textContent = '';
     } else {
       status.textContent = 'Connected';
-      last.textContent = 'Last pull: ' + (state.lastPulledAt ? fmtRelative(state.lastPulledAt) : 'never');
+      last.textContent = 'Updated ' + (state.lastPulledAt ? fmtRelative(state.lastPulledAt) : 'never');
     }
     btn.disabled = state.pulling;
+  }
+
+  // ----- Insight helpers ----------------------------------------------------
+  var DAY = 24 * 60 * 60 * 1000;
+  var STAPLE_MIN = 3;          // purchase dates before an item counts as a staple
+  var RECENT_DAYS = 90;        // price moves older than this are stale
+
+  function startOfToday() {
+    var n = new Date();
+    return new Date(n.getFullYear(), n.getMonth(), n.getDate());
+  }
+  function daysBetween(a, b) { return Math.round((b - a) / DAY); }
+  function median(nums) {
+    var s = nums.slice().sort(function (a, b) { return a - b; });
+    var m = Math.floor(s.length / 2);
+    return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+  }
+  function sum(list, f) { return list.reduce(function (t, x) { return t + f(x); }, 0); }
+  function groupBy(list, f) {
+    var by = {};
+    list.forEach(function (x) { var k = f(x); (by[k] = by[k] || []).push(x); });
+    return by;
+  }
+  function byDate(a, b) { return parseDate(a.date) - parseDate(b.date); }
+  function plural(n, word) { return n + ' ' + word + (n === 1 ? '' : 's'); }
+  function shortDate(d) { return parseDate(d).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }); }
+
+  // The sheet spells "sold by the piece" several ways (ea, each, pkg, pk).
+  function unitClass(u) { return String(u).toLowerCase() === 'lb' ? 'lb' : 'each'; }
+  function priceText(p, unit) { return fmtUSD(p) + (unit === 'lb' ? '/lb' : ''); }
+
+  // Rows whose date falls in the `days` ending today, shifted back by `offset` days.
+  function inWindow(rows, days, offset) {
+    var today = startOfToday();
+    return rows.filter(function (r) {
+      var d = parseDate(r.date);
+      if (!d) return false;
+      var ago = daysBetween(d, today) - (offset || 0);
+      return ago >= 0 && ago < days;
+    });
+  }
+
+  function change(now, before) { return before > 0 ? (now - before) / before : null; }
+
+  function deltaNode(d, suffix) {
+    if (d == null) return null;
+    var pct = Math.round(Math.abs(d) * 100);
+    if (pct < 1) return el('span', { class: 'delta-flat' }, 'no change' + (suffix || ''));
+    return el('span', { class: d > 0 ? 'delta-up' : 'delta-down' },
+      (d > 0 ? '▲ ' : '▼ ') + pct + '%' + (suffix || ''));
+  }
+
+  // One price series per item + store + unit, so a pound is never compared
+  // with a pack and one store is never compared with another. Free BOGO lines
+  // are not prices and are left out.
+  function priceSeries(items) {
+    var groups = groupBy(items.filter(function (li) { return priceFor(li) > 0.001 && parseDate(li.date); }), function (li) {
+      return [li.normalized_name, li.store, unitClass(li.unit)].join('|');
+    });
+    return Object.keys(groups).map(function (k) {
+      var lines = groups[k];
+      var dates = groupBy(lines, function (li) { return weekdayKey(li.date); });
+      var points = Object.keys(dates).sort().map(function (d) {
+        return { date: d, price: median(dates[d].map(priceFor)) };
+      });
+      var unit = unitClass(lines[0].unit);
+      var distinct = Object.keys(groupBy(points, function (p) { return p.price.toFixed(2); })).length;
+      return {
+        name: lines[0].normalized_name, store: lines[0].store, unit: unit,
+        category: lines[0].category, points: points,
+        spent: sum(lines, function (li) { return li.line_total; }),
+        // Meat and deli packs ring up at a new price every trip because the
+        // weight changes. That is not a price change.
+        byWeight: unit !== 'lb' && points.length >= STAPLE_MIN && distinct / points.length >= 0.7
+      };
+    });
+  }
+  function weekdayKey(d) {
+    var dt = parseDate(d);
+    return dt.getFullYear() + '-' + String(dt.getMonth() + 1).padStart(2, '0') + '-' + String(dt.getDate()).padStart(2, '0');
+  }
+
+  // Latest price paid vs. the median of every earlier price.
+  function priceMoves(items) {
+    var today = startOfToday();
+    return priceSeries(items).filter(function (s) {
+      return !s.byWeight && s.points.length >= STAPLE_MIN &&
+        daysBetween(parseDate(s.points[s.points.length - 1].date), today) <= RECENT_DAYS;
+    }).map(function (s) {
+      s.latest = s.points[s.points.length - 1].price;
+      s.usual = median(s.points.slice(0, -1).map(function (p) { return p.price; }));
+      s.change = change(s.latest, s.usual);
+      return s;
+    });
+  }
+
+  // Items bought on a steady rhythm that are due, or due within a week.
+  function restockList(items) {
+    var today = startOfToday();
+    var groups = groupBy(items.filter(function (li) { return parseDate(li.date); }), function (li) { return li.normalized_name; });
+    return Object.keys(groups).map(function (name) {
+      var lines = groups[name].slice().sort(byDate);
+      var dates = Object.keys(groupBy(lines, function (li) { return weekdayKey(li.date); })).sort().map(parseDate);
+      if (dates.length < 4) return null;
+      var gaps = dates.slice(1).map(function (d, i) { return daysBetween(dates[i], d); });
+      var gap = Math.round(median(gaps));
+      var since = daysBetween(dates[dates.length - 1], today);
+      var last = lines[lines.length - 1];
+      return { name: name, gap: gap, since: since, due: gap - since, times: dates.length, store: last.store };
+    }).filter(function (r) {
+      // Past two cycles it has probably been dropped, not forgotten.
+      return r && r.due <= 7 && r.since <= r.gap * 2;
+    }).sort(function (a, b) { return b.times - a.times; });
   }
 
   // ----- Views --------------------------------------------------------------
   function setView(view) {
     state.view = view;
-    $$('.nav-link').forEach(function (n) { n.classList.toggle('active', n.dataset.view === view); });
+    $$('.nav-link').forEach(function (n) {
+      var on = n.dataset.view === view;
+      n.classList.toggle('active', on);
+      if (on) n.setAttribute('aria-current', 'page'); else n.removeAttribute('aria-current');
+    });
     renderView();
+    window.scrollTo(0, 0);
   }
 
   function renderView() {
-    destroyCharts();
     var main = $('#main');
     clearNode(main);
-
-    if (!state.data) {
-      main.appendChild(renderEmptyShell());
-      return;
-    }
-
-    switch (state.view) {
-      case 'dashboard':  main.appendChild(renderDashboard()); break;
-      case 'stores':     main.appendChild(renderStores()); break;
-      case 'categories': main.appendChild(renderCategories()); break;
-      case 'items':      main.appendChild(renderItems()); break;
-      case 'receipts':   main.appendChild(renderReceipts()); break;
-      case 'sync':       openSyncModal(); main.appendChild(renderDashboard()); break;
-      default:           main.appendChild(renderDashboard());
-    }
+    if (!state.data) { main.appendChild(renderEmptyShell()); return; }
+    if (!(state.data.receipts || []).length) { main.appendChild(renderEmptyShell()); return; }
+    var views = { dashboard: renderDashboard, stores: renderStores, categories: renderCategories, items: renderItems, receipts: renderReceipts };
+    main.appendChild((views[state.view] || renderDashboard)());
   }
 
   function renderEmptyShell() {
     var configured = !!state.syncUrl;
     return el('div', { class: 'empty' }, [
-      el('div', { class: 'empty-title' }, configured ? 'No data yet' : 'Welcome'),
-      el('div', { class: 'empty-body' }, configured
-        ? 'Drop a receipt photo into your Claude chat to ingest your first trip. Then click Pull.'
-        : 'Configure sync to point at your Apps Script web-app URL to start tracking your weekly groceries.'),
-      el('div', { style: 'margin-top:18px;' }, [
-        el('button', { class: 'btn-primary', onClick: openSyncModal }, configured ? 'Edit sync settings' : 'Configure sync')
+      el('div', { class: 'empty-title' }, state.pulling ? 'Loading your receipts…' : configured ? 'No data yet' : 'Welcome'),
+      el('div', { class: 'empty-body' }, state.pulling ? '' : configured
+        ? 'Drop a receipt photo into your Claude chat to add your first trip. Then press Refresh.'
+        : 'Connect your Google Sheet to start tracking your weekly groceries.'),
+      state.pulling ? null : el('div', { style: 'margin-top:18px;' }, [
+        el('button', { class: 'btn-primary', onClick: openSyncModal }, configured ? 'Edit sync settings' : 'Set up sync')
       ])
     ]);
   }
 
-  // ----- Dashboard view -----------------------------------------------------
-  function renderDashboard() {
-    var items = getLineItems();
-    var receipts = state.data.receipts || [];
-    var weeks = aggregateByWeek(items);
-    var weekKeys = weekRange(items);
-    var thisWeek = weekKey(new Date());
-    // Calendar week before this one, whether or not either week has receipts yet
-    var lastWeekDay = new Date();
-    lastWeekDay.setDate(lastWeekDay.getDate() - 7);
-    var lastWeek = weekKey(lastWeekDay);
-
-    var thisTotal = (weeks[thisWeek] || { total: 0 }).total;
-    var lastTotal = (weeks[lastWeek] || { total: 0 }).total;
-    var delta = lastTotal > 0 ? (thisTotal - lastTotal) / lastTotal : null;
-
-    var allTimeTotal = items.reduce(function (s, i) { return s + i.line_total; }, 0);
-    var avgPerWeek = weekKeys.length > 0 ? allTimeTotal / weekKeys.length : 0;
-
-    var wrap = el('div', null, [
-      // Header
-      el('div', { class: 'view-header' }, [
-        el('div', null, [
-          el('div', { class: 'view-eyebrow' }, 'Overview'),
-          el('div', { class: 'view-title' }, 'Dashboard'),
-          el('div', { class: 'view-sub' }, 'Weekly grocery spend across ' + Object.keys(aggregateByStore(items, receipts)).length + ' stores. Sun–Sat weeks. Toggle pricing to compare per-unit vs. per-package.')
-        ]),
-        el('div', { class: 'view-controls' }, pricingToggle())
+  function viewHeader(title, sub, controls) {
+    return el('div', { class: 'view-header' }, [
+      el('div', null, [
+        el('h1', { class: 'view-title' }, title),
+        sub ? el('div', { class: 'view-sub' }, sub) : null
       ]),
+      controls ? el('div', { class: 'view-controls' }, controls) : null
+    ]);
+  }
 
-      // KPI strip
-      el('div', { class: 'kpi-row' }, [
-        kpi('This week', fmtUSD(thisTotal), thisWeek === '—' ? '' : weekLabel(thisWeek)),
-        kpi('vs. last week', delta == null ? '—' : (delta >= 0 ? '+' : '') + (delta * 100).toFixed(0) + '%',
-            'last week ' + fmtUSD(lastTotal), delta == null ? null : (delta >= 0 ? 'up' : 'down')),
-        kpi('Avg per week', fmtUSD(avgPerWeek), weekKeys.length + ' weeks tracked'),
-        kpi('Items tracked', String(items.length), receipts.length + ' receipts')
-      ]),
-
-      // Trend
-      el('div', { class: 'card' }, [
-        el('div', { class: 'card-header' }, [
-          el('div', { class: 'card-title' }, 'Weekly spend'),
-          el('div', { class: 'card-sub' }, 'Sun–Sat')
-        ]),
-        el('div', { class: 'chart-wrap tall', id: 'trend-wrap' })
-      ]),
-
-      // Two-up: category donut + store breakdown
-      el('div', { class: 'grid-2' }, [
-        el('div', { class: 'card' }, [
-          el('div', { class: 'card-header' }, [
-            el('div', { class: 'card-title' }, 'By category'),
-            el('div', { class: 'card-sub' }, 'all time')
-          ]),
-          el('div', { class: 'chart-wrap', id: 'cat-wrap' })
-        ]),
-        el('div', { class: 'card' }, [
-          el('div', { class: 'card-header' }, [
-            el('div', { class: 'card-title' }, 'By store'),
-            el('div', { class: 'card-sub' }, 'all time')
-          ]),
-          renderStoreList(aggregateByStore(items, receipts))
-        ])
-      ]),
-
-      // Cross-store volatility
-      el('div', { class: 'card' }, [
-        el('div', { class: 'card-header' }, [
-          el('div', null, [
-            el('div', { class: 'card-title' }, 'Cross-store volatility'),
-            el('div', { class: 'card-sub' }, 'items bought at 2+ stores, ranked by price spread')
-          ])
-        ]),
-        renderVolatilityTable(items)
-      ]),
-
-      // Frequently-bought
-      el('div', { class: 'card' }, [
-        el('div', { class: 'card-header' }, [
-          el('div', null, [
-            el('div', { class: 'card-title' }, 'Frequently bought'),
-            el('div', { class: 'card-sub' }, 'top items by purchase count')
-          ])
-        ]),
-        renderFrequentTable(items)
+  function card(title, sub, body, cls) {
+    return el('section', { class: 'card' + (cls ? ' ' + cls : '') }, [
+      el('div', { class: 'card-header' }, [
+        el('h2', { class: 'card-title' }, title),
+        sub ? el('div', { class: 'card-sub' }, sub) : null
       ])
-    ]);
-
-    // After the DOM is in place, mount the charts
-    setTimeout(function () {
-      mountTrendChart(weekKeys, weeks);
-      mountCategoryChart(aggregateByCategory(items));
-    }, 0);
-
-    return wrap;
+    ].concat(body));
   }
 
-  function pricingToggle() {
-    return el('div', { class: 'toggle' }, [
-      el('button', { class: state.pricingMode === 'unit' ? 'on' : '', onClick: function () {
-        savePricingMode('unit'); renderView();
-      } }, 'Per unit'),
-      el('button', { class: state.pricingMode === 'package' ? 'on' : '', onClick: function () {
-        savePricingMode('package'); renderView();
-      } }, 'Per package')
-    ]);
+  function segmented(options, current, onPick, label) {
+    return el('div', { class: 'toggle', role: 'group', 'aria-label': label }, options.map(function (o) {
+      return el('button', {
+        type: 'button', class: o.value === current ? 'on' : '',
+        'aria-pressed': String(o.value === current), onClick: function () { onPick(o.value); }
+      }, o.label);
+    }));
   }
 
-  function kpi(label, value, foot, dir) {
-    var classes = 'kpi-foot' + (dir ? ' ' + dir : '');
-    return el('div', { class: 'kpi-card' }, [
-      el('div', { class: 'kpi-label' }, label),
-      el('div', { class: 'kpi-value' }, value),
-      foot ? el('div', { class: classes }, foot) : null
-    ]);
+  function rangeToggle() {
+    return segmented([
+      { value: '30', label: '30 days' }, { value: '90', label: '90 days' }, { value: 'all', label: 'All' }
+    ], state.range, function (v) { saveRange(v); renderView(); }, 'Time range');
   }
 
-  function renderStoreList(byStore) {
-    var stores = Object.keys(byStore).map(function (k) { return byStore[k]; })
-      .sort(function (a, b) { return b.total - a.total; });
-    if (!stores.length) {
-      return el('div', { class: 'empty-body' }, 'No store data yet.');
-    }
-    var max = stores[0].total || 1;
-    return el('div', null, stores.map(function (s) {
-      var pct = (s.total / max) * 100;
-      return el('div', { style: 'margin-bottom:14px;' }, [
-        el('div', { style: 'display:flex;justify-content:space-between;align-items:baseline;gap:12px;margin-bottom:4px;' }, [
-          el('div', { style: 'font-family:var(--serif);font-size:18px;color:var(--brackish);font-weight:500;' }, s.store),
-          el('div', { style: 'font-variant-numeric:tabular-nums;' }, fmtUSD(s.total))
+  // Current rows for the chosen range, plus the equal span before it.
+  function ranged(rows) {
+    if (state.range === 'all') return { now: rows, before: null };
+    var days = Number(state.range);
+    return { now: inWindow(rows, days), before: inWindow(rows, days, days) };
+  }
+
+  // Stores you visit keep their own color; the occasional ones share a neutral.
+  function storeColor(name) {
+    return name === 'Costco' ? 'var(--costco)' : name === 'Publix' ? 'var(--publix)' : 'var(--other-store)';
+  }
+
+  // Horizontal bars. rows: { name, value, note, delta, color, onClick }
+  function barList(rows) {
+    var max = Math.max.apply(null, rows.map(function (r) { return r.value; }).concat([1]));
+    return el('div', { class: 'bars' }, rows.map(function (r) {
+      return el('div', { class: 'bar-row' }, [
+        el('div', { class: 'bar-top' }, [
+          el('span', { class: 'bar-name' }, r.name),
+          el('span', { class: 'bar-value' }, [r.delta || null, fmtUSD(r.value, { minF: 0, maxF: 0 })])
         ]),
-        el('div', { style: 'height:4px;background:var(--rule-soft);position:relative;' }, [
-          el('div', { style: 'position:absolute;left:0;top:0;height:100%;width:' + pct + '%;background:var(--cordovan);' })
-        ]),
-        el('div', { style: 'font-size:11px;color:var(--warm-stone);margin-top:4px;letter-spacing:0.04em;' },
-          (s.trips || 0) + ' trips · ' + s.items.length + ' items')
+        el('div', { class: 'bar-track' }, el('div', {
+          class: 'bar-fill', style: 'width:' + Math.max(0, r.value / max * 100) + '%;background:' + (r.color || 'var(--brackish)')
+        })),
+        r.note ? el('div', { class: 'bar-note' }, r.note) : null
       ]);
     }));
   }
 
-  // Build the detail (purchase history) row that appears under an expanded item.
-  // Sorted by date descending. Min/max prices highlighted.
-  function buildPurchaseDetail(item, colspan) {
-    var rows = item.prices.slice().sort(function (a, b) {
-      var da = parseDate(a.date), db = parseDate(b.date);
-      return (db ? db.getTime() : 0) - (da ? da.getTime() : 0);
-    });
-    var minP = item.minPrice, maxP = item.maxPrice;
+  // ----- Dashboard ----------------------------------------------------------
+  function renderDashboard() {
+    var items = getLineItems();
+    var receipts = state.data.receipts || [];
+    var r = ranged(receipts), li = ranged(items);
+    var paid = function (x) { return Number(x.total) || 0; };
+    var spent = sum(r.now, paid);
+    var before = r.before ? sum(r.before, paid) : 0;
+    var label = state.range === 'all' ? 'since ' + fmtDate(receipts.slice().sort(byDate)[0].date) : 'in the last ' + state.range + ' days';
 
-    var inner = el('table', { class: 'inner-data' }, [
-      el('thead', null, el('tr', null, [
-        el('th', null, 'Date'),
-        el('th', null, 'Store'),
-        el('th', { class: 'num' }, 'Qty'),
-        el('th', { class: 'num' }, 'Unit price'),
-        el('th', { class: 'num' }, 'Line total'),
-        el('th', null, '')
-      ])),
-      el('tbody', null, rows.map(function (p) {
-        var price = Number(p.price) || 0;
-        var isMin = Math.abs(price - minP) < 0.001;
-        var isMax = Math.abs(price - maxP) < 0.001 && minP !== maxP;
-        var marker = isMax
-          ? el('span', { class: 'pill danger' }, 'high')
-          : isMin
-            ? el('span', { class: 'pill brackish' }, 'low')
-            : null;
-        var cls = isMax ? 'price-high' : (isMin ? 'price-low' : '');
-        return el('tr', null, [
-          el('td', null, fmtDate(p.date)),
-          el('td', null, p.store || '—'),
-          el('td', { class: 'num' }, fmtNum(p.qty, 2) + (p.unit ? ' ' + p.unit : '')),
-          el('td', { class: 'num ' + cls }, fmtUSD(price, { maxF: 3 })),
-          el('td', { class: 'num' }, fmtUSD(p.line_total)),
-          el('td', null, marker)
-        ]);
-      }))
-    ]);
+    var moves = priceMoves(items);
+    var weight = sum(moves, function (m) { return m.spent; });
+    var drift = weight ? sum(moves, function (m) { return m.change * m.spent; }) / weight : null;
+    var basket = r.now.length ? spent / r.now.length : 0;
+    var basketBefore = r.before && r.before.length ? before / r.before.length : 0;
 
-    return el('tr', { class: 'expand-detail' }, [
-      el('td', { colspan: String(colspan) }, [
-        el('div', { class: 'detail-wrap' }, [
-          el('div', { class: 'detail-meta' },
-            rows.length + ' purchases · ' + Object.keys(item.stores).join(', ')),
-          inner
+    var cats = li.now.length ? categoryRows(li.now, li.before) : [];
+    var top = cats.slice(0, 7);
+    var rest = cats.slice(7);
+    if (rest.length) top.push({ name: 'Everything else', value: sum(rest, function (c) { return c.value; }) });
+
+    var stores = groupBy(r.now, function (x) { return x.store || 'Unknown'; });
+    var storeRows = Object.keys(stores).map(function (s) {
+      var t = sum(stores[s], paid);
+      return { name: s, value: t, color: storeColor(s), note: plural(stores[s].length, 'trip') + ', ' + fmtUSD(t / stores[s].length, { minF: 0, maxF: 0 }) + ' average' };
+    }).sort(function (a, b) { return b.value - a.value; });
+
+    return el('div', null, [
+      viewHeader('Dashboard', null, rangeToggle()),
+      el('section', { class: 'hero' }, [
+        el('div', { class: 'hero-main' }, [
+          el('div', { class: 'hero-value' }, fmtUSD(spent, { minF: 0, maxF: 0 })),
+          el('div', { class: 'hero-label' }, ['spent ' + label, r.before && before ? ' · ' : null,
+            r.before && before ? deltaNode(change(spent, before), ' vs. the ' + state.range + ' days before') : null])
+        ]),
+        el('div', { class: 'hero-stats' }, [
+          stat('Trips', String(r.now.length), r.before ? r.before.length + ' the period before' : null),
+          stat('Average basket', fmtUSD(basket, { minF: 0, maxF: 0 }), basketBefore ? deltaNode(change(basket, basketBefore)) : null),
+          stat('Staple prices', drift == null ? '—' : (Math.abs(drift) < 0.005 ? 'Flat' : (drift > 0 ? '+' : '−') + Math.abs(drift * 100).toFixed(1) + '%'),
+            'latest vs. usual, ' + plural(moves.length, 'item'))
         ])
+      ]),
+      card('Weekly spend', 'Sunday to Saturday, tax included', weeklyChart(receipts)),
+      el('div', { class: 'grid-2' }, [
+        card('Price moves', 'Last price paid vs. your usual price at the same store', priceMoveList(moves)),
+        card('Probably running low', 'Based on how often you buy it', restockTable(restockList(items)))
+      ]),
+      el('div', { class: 'grid-2' }, [
+        card('Where it goes', 'By category, before tax', cats.length ? barList(top) : emptyNote('No receipts in this period.')),
+        card('By store', 'Tax included', storeRows.length ? barList(storeRows) : emptyNote('No receipts in this period.'))
       ])
     ]);
   }
 
-  // Make a <tr> click-to-expand. Returns an array [mainRow, detailRowOrNull]
-  // so the caller can append both into <tbody>. State persists via state.expandedItems.
-  // `rerender` defaults to renderView, but the items view passes its own
-  // renderTable so its search input doesn't get torn down on each click.
-  function expandableRow(item, colspan, mainCells, rerender) {
-    var key = item.name;
-    var isOpen = !!state.expandedItems[key];
-    var caret = el('span', { class: 'caret' + (isOpen ? ' open' : '') }, '▸');
-    // Inject caret into the first cell
-    if (mainCells.length && mainCells[0].nodeName === 'TD') {
-      mainCells[0].insertBefore(caret, mainCells[0].firstChild);
-    }
-    var main = el('tr', {
-      class: 'expandable' + (isOpen ? ' open' : ''),
-      onClick: function () {
-        if (state.expandedItems[key]) delete state.expandedItems[key];
-        else state.expandedItems[key] = true;
-        (rerender || renderView)();
-      }
-    });
-    mainCells.forEach(function (c) { main.appendChild(c); });
-    return [main, isOpen ? buildPurchaseDetail(item, colspan) : null];
+  function emptyNote(t) { return el('div', { class: 'empty-body' }, t); }
+
+  function stat(label, value, foot) {
+    return el('div', { class: 'stat' }, [
+      el('div', { class: 'stat-label' }, label),
+      el('div', { class: 'stat-value' }, value),
+      foot ? el('div', { class: 'stat-foot' }, foot) : null
+    ]);
   }
 
-  function renderVolatilityTable(items) {
-    var byItem = aggregateByItem(items);
-    var rows = Object.keys(byItem).map(function (k) { return byItem[k]; })
-      .filter(function (e) { return e.storeCount >= 2; })
-      .sort(function (a, b) { return b.volatility - a.volatility; })
-      .slice(0, 12);
+  function categoryRows(now, before) {
+    var a = groupBy(now, function (x) { return x.category; });
+    var b = before ? groupBy(before, function (x) { return x.category; }) : {};
+    var total = function (x) { return x.line_total; };
+    return Object.keys(a).map(function (c) {
+      var t = sum(a[c], total);
+      var prev = b[c] ? sum(b[c], total) : 0;
+      return { name: c, value: t, count: a[c].length, items: a[c], delta: prev > 0 ? deltaNode(change(t, prev)) : null };
+    }).sort(function (x, y) { return y.value - x.value; });
+  }
 
-    if (!rows.length) {
-      return el('div', { class: 'empty-body' }, 'No cross-store items yet — buy the same item at two different stores to see volatility data.');
+  // Stacked bars, one per week. Weeks with no receipt stay visible as gaps and
+  // are left out of the average, since a missing receipt is not a $0 week.
+  function weeklyChart(receipts) {
+    var weeks = groupBy(receipts, function (r) { return weekKey(r.date); });
+    var keys = weekRange(receipts);
+    var totals = keys.map(function (k) { return sum(weeks[k] || [], function (r) { return Number(r.total) || 0; }); });
+    var shopped = totals.filter(function (t) { return t > 0; });
+    var avg = sum(shopped, function (t) { return t; }) / (shopped.length || 1);
+    var step = Math.max.apply(null, totals) > 400 ? 200 : 100;
+    var top = Math.ceil(Math.max.apply(null, totals) / step) * step || step;
+    var ticks = [];
+    for (var t = 0; t <= top; t += step) ticks.push(t);
+
+    var readout = el('div', { class: 'chart-readout', 'aria-live': 'polite' });
+    function describe(i) {
+      clearNode(readout);
+      if (i == null) {
+        readout.appendChild(document.createTextNode('Average ' + fmtUSD(avg, { minF: 0, maxF: 0 }) + ' in the ' + shopped.length + ' weeks with receipts. ' + (keys.length - shopped.length) + ' weeks have none.'));
+        return;
+      }
+      var rs = (weeks[keys[i]] || []).slice().sort(byDate);
+      readout.appendChild(el('strong', null, weekLabel(keys[i]) + ': '));
+      readout.appendChild(document.createTextNode(rs.length
+        ? fmtUSD(totals[i]) + ' (' + rs.map(function (r) { return r.store + ' ' + fmtUSD(r.total); }).join(', ') + ')'
+        : 'no receipts'));
     }
+    describe(null);
 
-    var unitLabel = state.pricingMode === 'unit' ? 'per unit' : 'per package';
-    var COLS = 6;
-    var table = el('table', { class: 'data expandable-table' });
-    table.appendChild(el('thead', null, el('tr', null, [
-      el('th', null, 'Item'),
-      el('th', null, 'Stores'),
-      el('th', { class: 'num' }, 'Min ' + unitLabel),
-      el('th', { class: 'num' }, 'Max ' + unitLabel),
-      el('th', { class: 'num' }, 'Range'),
-      el('th', { class: 'num' }, 'Volatility')
-    ])));
-    var tbody = el('tbody');
-    rows.forEach(function (e) {
-      var pair = expandableRow(e, COLS, [
-        el('td', null, [
-          el('div', null, e.name),
-          el('div', { class: 'cell-meta' }, e.category)
-        ]),
-        el('td', null, Object.keys(e.stores).join(', ')),
-        el('td', { class: 'num' }, fmtUSD(e.minPrice, { maxF: 3 })),
-        el('td', { class: 'num' }, fmtUSD(e.maxPrice, { maxF: 3 })),
-        el('td', { class: 'num' }, fmtUSD(e.priceRange, { maxF: 3 })),
-        el('td', { class: 'num' }, fmtPct(e.volatility, 0))
+    var lastMonth = -1;
+    var cols = keys.map(function (k, i) {
+      var month = parseDate(k).getMonth();
+      var tick = month !== lastMonth ? parseDate(k).toLocaleDateString(undefined, { month: 'short' }) : '';
+      lastMonth = month;
+      // A first month with only a few weeks has no room for its label.
+      if (i === 0 && keys[3] && parseDate(keys[3]).getMonth() !== month) tick = '';
+      var parts = {};
+      (weeks[k] || []).forEach(function (r) {
+        var s = r.store === 'Costco' || r.store === 'Publix' ? r.store : 'Other';
+        parts[s] = (parts[s] || 0) + (Number(r.total) || 0);
+      });
+      return el('button', {
+        type: 'button', class: 'week' + (totals[i] ? '' : ' none'),
+        'aria-label': weekLabel(k) + ', ' + (totals[i] ? fmtUSD(totals[i]) : 'no receipts'),
+        onMouseenter: function () { describe(i); }, onFocus: function () { describe(i); }, onClick: function () { describe(i); }
+      }, [
+        el('span', { class: 'week-stack' }, ['Other', 'Publix', 'Costco'].filter(function (s) { return parts[s]; }).map(function (s) {
+          return el('span', { class: 'week-seg', style: 'height:' + (parts[s] / top * 100) + '%;background:' + storeColor(s) });
+        })),
+        el('span', { class: 'week-tick' }, tick)
       ]);
-      tbody.appendChild(pair[0]);
-      if (pair[1]) tbody.appendChild(pair[1]);
     });
-    table.appendChild(tbody);
-    return table;
+
+    return el('div', null, [
+      el('div', { class: 'chart-top' }, [
+        readout,
+        el('div', { class: 'legend' }, ['Costco', 'Publix', 'Other stores'].map(function (s) {
+          return el('span', null, [el('i', { style: 'background:' + storeColor(s) }), s]);
+        }))
+      ]),
+      el('div', { class: 'weeks', onMouseleave: function () { describe(null); } }, [
+        el('div', { class: 'weeks-grid', 'aria-hidden': 'true' }, ticks.map(function (t) {
+          return el('span', { style: 'bottom:' + (t / top * 100) + '%' }, el('b', null, '$' + t));
+        }).concat([el('span', { class: 'avg', style: 'bottom:' + (avg / top * 100) + '%' })])),
+        el('div', { class: 'weeks-bars' }, cols)
+      ])
+    ]);
   }
 
-  function renderFrequentTable(items) {
-    var byItem = aggregateByItem(items);
-    var rows = Object.keys(byItem).map(function (k) { return byItem[k]; })
-      .sort(function (a, b) { return b.count - a.count; })
-      .slice(0, 12);
+  function priceMoveList(moves) {
+    var moved = moves.filter(function (m) { return Math.abs(m.change) >= 0.03; });
+    var steady = moves.length - moved.length;
+    if (!moves.length) return emptyNote('Buy an item three times at one store to see its price trend here.');
+    var up = moved.filter(function (m) { return m.change > 0; }).sort(function (a, b) { return b.change - a.change; }).slice(0, 5);
+    var down = moved.filter(function (m) { return m.change < 0; }).sort(function (a, b) { return a.change - b.change; }).slice(0, 5);
+    return el('div', null, [
+      el('div', { class: 'move-list' }, up.concat(down).map(function (m) {
+        return el('button', { type: 'button', class: 'move', onClick: function () { openItem(m.name); } }, [
+          el('span', { class: 'move-name' }, [m.name, el('small', null, m.store + ' · ' + shortDate(m.points[m.points.length - 1].date))]),
+          sparkline(m.points, m.change > 0),
+          el('span', { class: 'move-price' }, [priceText(m.latest, m.unit), el('small', null, 'usually ' + fmtUSD(m.usual))]),
+          deltaNode(m.change)
+        ]);
+      })),
+      steady ? el('p', { class: 'card-foot' }, plural(steady, 'other staple') + ' cost what they usually do.') : null
+    ]);
+  }
 
-    if (!rows.length) {
-      return el('div', { class: 'empty-body' }, 'No items yet.');
-    }
+  function svg(tag, attrs, children) {
+    var n = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    Object.keys(attrs || {}).forEach(function (k) { n.setAttribute(k, attrs[k]); });
+    (children || []).forEach(function (c) { n.appendChild(typeof c === 'string' ? document.createTextNode(c) : c); });
+    return n;
+  }
 
-    var unitLabel = state.pricingMode === 'unit' ? 'avg per unit' : 'avg per package';
-    var COLS = 5;
-    var table = el('table', { class: 'data expandable-table' });
-    table.appendChild(el('thead', null, el('tr', null, [
-      el('th', null, 'Item'),
-      el('th', { class: 'num' }, 'Times bought'),
-      el('th', { class: 'num' }, unitLabel),
-      el('th', { class: 'num' }, 'Total spent'),
-      el('th', null, 'Trend')
-    ])));
-    var tbody = el('tbody');
-    rows.forEach(function (e) {
-      var last = e.prices[e.prices.length - 1].price;
-      var trendCls = 'delta-flat', trendText = 'flat';
-      if (last > e.avgPrice * 1.05) { trendCls = 'delta-up';   trendText = '↑ ' + fmtPct((last - e.avgPrice) / e.avgPrice, 0); }
-      else if (last < e.avgPrice * 0.95) { trendCls = 'delta-down'; trendText = '↓ ' + fmtPct((e.avgPrice - last) / e.avgPrice, 0); }
-      var pair = expandableRow(e, COLS, [
-        el('td', null, [
-          el('div', null, e.name),
-          el('div', { class: 'cell-meta' }, e.category + ' · ' + e.storeCount + ' store' + (e.storeCount === 1 ? '' : 's'))
-        ]),
-        el('td', { class: 'num' }, String(e.count)),
-        el('td', { class: 'num' }, fmtUSD(e.avgPrice, { maxF: 3 })),
-        el('td', { class: 'num' }, fmtUSD(e.totalSpent)),
-        el('td', null, el('span', { class: trendCls }, trendText))
+  function sparkline(points, up) {
+    var W = 84, H = 26, P = 4;
+    var ps = points.map(function (p) { return p.price; });
+    var lo = Math.min.apply(null, ps), hi = Math.max.apply(null, ps), span = hi - lo || 1;
+    var t0 = parseDate(points[0].date).getTime(), t1 = parseDate(points[points.length - 1].date).getTime();
+    var xy = points.map(function (p) {
+      return [P + (parseDate(p.date).getTime() - t0) / (t1 - t0 || 1) * (W - 2 * P), H - P - (p.price - lo) / span * (H - 2 * P)];
+    });
+    var end = xy[xy.length - 1];
+    return svg('svg', { viewBox: '0 0 ' + W + ' ' + H, width: W, height: H, class: 'spark', 'aria-hidden': 'true' }, [
+      svg('polyline', { points: xy.map(function (p) { return p.join(','); }).join(' '), fill: 'none', stroke: 'var(--warm-stone)', 'stroke-width': 1.5, 'stroke-linejoin': 'round' }),
+      svg('circle', { cx: end[0], cy: end[1], r: 3.5, fill: up ? 'var(--danger)' : 'var(--success)' })
+    ]);
+  }
+
+  function restockTable(rows) {
+    if (!rows.length) return emptyNote('Nothing looks due this week.');
+    return el('div', { class: 'restock' }, rows.slice(0, 10).map(function (r) {
+      return el('button', { type: 'button', class: 'move', onClick: function () { openItem(r.name); } }, [
+        el('span', { class: 'move-name' }, [r.name, el('small', null, 'Every ' + plural(r.gap, 'day') + ', last from ' + r.store)]),
+        el('span', { class: 'move-price' }, [r.since + ' days ago', el('small', null, r.due < 0 ? plural(-r.due, 'day') + ' past due' : r.due === 0 ? 'due today' : 'due in ' + plural(r.due, 'day'))])
       ]);
-      tbody.appendChild(pair[0]);
-      if (pair[1]) tbody.appendChild(pair[1]);
-    });
-    table.appendChild(tbody);
-    return table;
+    }));
   }
 
-  // ----- Charts -------------------------------------------------------------
-  var COLORS = {
-    cordovan:   '#9E6B5A',
-    brackish:   '#355850',
-    warmStone:  '#7A7169',
-    warmIvory:  '#F5EFE6',
-    rule:       '#E8DFD2'
-  };
-  var CATEGORY_PALETTE = [
-    '#9E6B5A', '#355850', '#7A9E7E', '#C8A97E', '#A8C5D6', '#D4A373',
-    '#5B8E8B', '#E0A87E', '#B5896C', '#8B8580', '#A89B92', '#7A7169'
-  ];
-
-  function mountTrendChart(weekKeys, weeks) {
-    var canvas = $('#trend-wrap');
-    if (!canvas) return;
-    canvas.innerHTML = '';
-    var c = document.createElement('canvas');
-    canvas.appendChild(c);
-    if (!weekKeys.length) {
-      canvas.innerHTML = '<div class="empty-body" style="padding:60px 0;">No weeks yet.</div>';
-      return;
-    }
-    var labels = weekKeys.map(weekLabel);
-    var data = weekKeys.map(function (k) { return weeks[k] ? weeks[k].total : 0; });
-    charts.trend = new Chart(c.getContext('2d'), {
-      type: 'line',
-      data: {
-        labels: labels,
-        datasets: [{
-          data: data,
-          borderColor: COLORS.cordovan,
-          backgroundColor: 'rgba(158,107,90,0.08)',
-          fill: true,
-          tension: 0.25,
-          pointRadius: 3,
-          pointBackgroundColor: COLORS.cordovan,
-          pointBorderColor: COLORS.cordovan,
-          borderWidth: 2
-        }]
-      },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        plugins: { legend: { display: false }, tooltip: {
-          callbacks: { label: function (ctx) { return fmtUSD(ctx.parsed.y); } }
-        } },
-        scales: {
-          x: { grid: { display: false }, ticks: { color: COLORS.warmStone, font: { family: 'DM Sans', size: 10 } } },
-          y: { grid: { color: COLORS.rule }, ticks: { color: COLORS.warmStone, font: { family: 'DM Sans', size: 10 },
-            callback: function (v) { return '$' + Number(v).toLocaleString(); } } }
-        }
-      }
-    });
-  }
-
-  function mountCategoryChart(byCat) {
-    var wrap = $('#cat-wrap');
-    if (!wrap) return;
-    wrap.innerHTML = '';
-    var c = document.createElement('canvas');
-    wrap.appendChild(c);
-    var keys = Object.keys(byCat).sort(function (a, b) { return byCat[b] - byCat[a]; });
-    if (!keys.length) {
-      wrap.innerHTML = '<div class="empty-body" style="padding:60px 0;">No category data yet.</div>';
-      return;
-    }
-    var values = keys.map(function (k) { return byCat[k]; });
-    charts.cat = new Chart(c.getContext('2d'), {
-      type: 'doughnut',
-      data: {
-        labels: keys,
-        datasets: [{
-          data: values,
-          backgroundColor: keys.map(function (_, i) { return CATEGORY_PALETTE[i % CATEGORY_PALETTE.length]; }),
-          borderColor: COLORS.warmIvory,
-          borderWidth: 2
-        }]
-      },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        cutout: '62%',
-        plugins: {
-          legend: { position: 'right', labels: {
-            color: COLORS.warmStone,
-            font: { family: 'DM Sans', size: 10 },
-            boxWidth: 10, boxHeight: 10
-          } },
-          tooltip: {
-            callbacks: { label: function (ctx) { return ctx.label + ': ' + fmtUSD(ctx.parsed); } }
-          }
-        }
-      }
-    });
-  }
-
-  // ----- Stores view --------------------------------------------------------
+  // ----- Stores -------------------------------------------------------------
   function renderStores() {
     var items = getLineItems();
     var receipts = state.data.receipts || [];
-    var byStore = aggregateByStore(items, receipts);
-    var stores = Object.keys(byStore).map(function (k) { return byStore[k]; }).sort(function (a, b) { return b.total - a.total; });
+    var trips = groupBy(receipts, function (r) { return r.store || 'Unknown'; });
+    var lines = groupBy(items, function (l) { return l.store || 'Unknown'; });
+    var paid = function (r) { return Number(r.total) || 0; };
+    var names = Object.keys(trips).sort(function (a, b) { return sum(trips[b], paid) - sum(trips[a], paid); });
+    var regular = names.filter(function (n) { return trips[n].length >= 3; });
+    var rare = names.filter(function (n) { return trips[n].length < 3; });
 
-    var wrap = el('div', null, [
-      el('div', { class: 'view-header' }, [
-        el('div', null, [
-          el('div', { class: 'view-eyebrow' }, 'Overview'),
-          el('div', { class: 'view-title' }, 'Stores'),
-          el('div', { class: 'view-sub' }, 'Per-store deep dive — what you buy where, and how often.')
-        ])
-      ])
+    return el('div', null, [
+      viewHeader('Stores', 'What you buy where, and how prices compare. All time.'),
+      el('div', { class: 'grid-2 even' }, regular.map(function (n) {
+        var total = sum(trips[n], paid);
+        var its = groupBy(lines[n] || [], function (l) { return l.normalized_name; });
+        var topItems = Object.keys(its).map(function (k) {
+          return { name: k, times: Object.keys(groupBy(its[k], function (l) { return l.receipt_id; })).length, spent: sum(its[k], function (l) { return l.line_total; }) };
+        }).sort(function (a, b) { return b.spent - a.spent; }).slice(0, 8);
+        return card(n, fmtUSD(total, { minF: 0, maxF: 0 }) + ' over ' + plural(trips[n].length, 'trip') + ', ' + fmtUSD(total / trips[n].length, { minF: 0, maxF: 0 }) + ' average', [
+          barList(categoryRows(lines[n] || []).slice(0, 5).map(function (c) { return { name: c.name, value: c.value, color: storeColor(n) }; })),
+          el('h3', { class: 'sub-title' }, 'Most spent on'),
+          el('table', { class: 'data compact' }, [
+            el('thead', null, el('tr', null, [el('th', null, 'Item'), el('th', { class: 'num' }, 'Trips'), el('th', { class: 'num' }, 'Spent')])),
+            el('tbody', null, topItems.map(function (i) {
+              return el('tr', null, [el('td', null, itemLink(i.name)), el('td', { class: 'num' }, String(i.times)), el('td', { class: 'num' }, fmtUSD(i.spent))]);
+            }))
+          ])
+        ]);
+      })),
+      rare.length ? card('Occasional stores', null, barList(rare.map(function (n) {
+        return { name: n, value: sum(trips[n], paid), color: storeColor(n), note: plural(trips[n].length, 'trip') };
+      }))) : null,
+      card('Same item, different store', 'Latest price paid at each', compareTable(items))
     ]);
-
-    if (!stores.length) {
-      wrap.appendChild(el('div', { class: 'empty' }, [
-        el('div', { class: 'empty-title' }, 'No stores yet'),
-        el('div', { class: 'empty-body' }, 'Upload a receipt to start tracking.')
-      ]));
-      return wrap;
-    }
-
-    stores.forEach(function (s) {
-      var topCats = Object.keys(s.categories).map(function (k) { return { name: k, total: s.categories[k] }; })
-        .sort(function (a, b) { return b.total - a.total; }).slice(0, 5);
-      // Top items at this store
-      var byItem = {};
-      s.items.forEach(function (li) {
-        var n = li.normalized_name || li.raw_name;
-        if (!byItem[n]) byItem[n] = { name: n, count: 0, total: 0, prices: [] };
-        byItem[n].count += 1;
-        byItem[n].total += li.line_total;
-        byItem[n].prices.push(priceFor(li));
-      });
-      var topItems = Object.keys(byItem).map(function (k) { return byItem[k]; })
-        .sort(function (a, b) { return b.count - a.count; }).slice(0, 8);
-
-      wrap.appendChild(el('div', { class: 'card' }, [
-        el('div', { class: 'card-header' }, [
-          el('div', null, [
-            el('div', { class: 'card-title' }, s.store),
-            el('div', { class: 'card-sub' }, fmtUSD(s.total) + ' across ' + (s.trips || 0) + ' trips · ' + s.items.length + ' items')
-          ])
-        ]),
-        el('div', { class: 'grid-2' }, [
-          el('div', null, [
-            el('div', { class: 'kpi-label' }, 'Top categories'),
-            el('table', { class: 'data', style: 'margin-top:8px;' }, [
-              el('tbody', null, topCats.map(function (c) {
-                return el('tr', null, [
-                  el('td', null, c.name),
-                  el('td', { class: 'num' }, fmtUSD(c.total))
-                ]);
-              }))
-            ])
-          ]),
-          el('div', null, [
-            el('div', { class: 'kpi-label' }, 'Top items'),
-            el('table', { class: 'data', style: 'margin-top:8px;' }, [
-              el('tbody', null, topItems.map(function (i) {
-                var avg = i.prices.reduce(function (s, p) { return s + p; }, 0) / i.prices.length;
-                return el('tr', null, [
-                  el('td', null, i.name),
-                  el('td', { class: 'num' }, i.count + 'x'),
-                  el('td', { class: 'num' }, fmtUSD(avg, { maxF: 3 }))
-                ]);
-              }))
-            ])
-          ])
-        ])
-      ]));
-    });
-
-    return wrap;
   }
 
-  // ----- Categories view ----------------------------------------------------
+  function itemLink(name) {
+    return el('button', { type: 'button', class: 'link', onClick: function () { openItem(name); } }, name);
+  }
+
+  function compareTable(items) {
+    var groups = groupBy(priceSeries(items), function (s) { return s.name; });
+    var rows = Object.keys(groups).map(function (n) {
+      // keep the most-bought unit for each store
+      var stores = groupBy(groups[n], function (s) { return s.store; });
+      var list = Object.keys(stores).map(function (s) {
+        return stores[s].sort(function (a, b) { return b.points.length - a.points.length; })[0];
+      });
+      list.forEach(function (s) { s.latest = s.points[s.points.length - 1].price; });
+      list.sort(function (a, b) { return a.latest - b.latest; });
+      return { name: n, list: list, fair: list.every(function (s) { return s.unit === 'lb'; }), spent: sum(list, function (s) { return s.spent; }) };
+    }).filter(function (r) { return r.list.length > 1; })
+      .sort(function (a, b) { return (b.fair - a.fair) || (b.spent - a.spent); });
+    if (!rows.length) return emptyNote('Buy the same item at two stores to compare it here.');
+    return el('div', null, [
+      el('table', { class: 'data compact' }, [
+        el('thead', null, el('tr', null, [el('th', null, 'Item'), el('th', null, 'Prices'), el('th', null, 'Cheaper')])),
+        el('tbody', null, rows.map(function (r) {
+          var lo = r.list[0], hi = r.list[r.list.length - 1];
+          return el('tr', null, [
+            el('td', null, itemLink(r.name)),
+            el('td', null, r.list.map(function (s) { return el('div', { class: 'price-line' }, [s.store + ' ' + priceText(s.latest, s.unit), el('span', { class: 'muted' }, ' ' + shortDate(s.points[s.points.length - 1].date))]); })),
+            el('td', null, r.fair
+              ? (lo.latest < hi.latest ? lo.store + ' by ' + Math.round((1 - lo.latest / hi.latest) * 100) + '%' : 'Same')
+              : el('span', { class: 'muted' }, 'Pack sizes may differ'))
+          ]);
+        }))
+      ]),
+      el('p', { class: 'card-foot' }, 'Only items sold by the pound can be compared fairly today. The rest need a pack size in the Sheet.')
+    ]);
+  }
+
+  // ----- Categories ---------------------------------------------------------
   function renderCategories() {
-    var items = getLineItems();
-    var byCat = {};
-    items.forEach(function (li) {
-      var c = li.category || 'Other';
-      if (!byCat[c]) byCat[c] = { name: c, total: 0, count: 0, items: [] };
-      byCat[c].total += li.line_total;
-      byCat[c].count += 1;
-      byCat[c].items.push(li);
-    });
-    var rows = Object.keys(byCat).map(function (k) { return byCat[k]; }).sort(function (a, b) { return b.total - a.total; });
-
-    var wrap = el('div', null, [
-      el('div', { class: 'view-header' }, [
-        el('div', null, [
-          el('div', { class: 'view-eyebrow' }, 'Overview'),
-          el('div', { class: 'view-title' }, 'Categories'),
-          el('div', { class: 'view-sub' }, 'Spending by category. Categories are learned from your receipts and stored in the Sheet — edit there to retag.')
-        ])
-      ])
+    var li = ranged(getLineItems());
+    var rows = categoryRows(li.now, li.before);
+    var total = sum(rows, function (r) { return r.value; });
+    var max = rows.length ? rows[0].value : 1;
+    return el('div', null, [
+      viewHeader('Categories', 'Before tax. Open a category to see what drives it.', rangeToggle()),
+      rows.length ? el('section', { class: 'card flush' }, rows.map(function (c) {
+        return disclosure('cat', c.name, [
+          el('span', { class: 'cat-name' }, c.name),
+          el('span', { class: 'cat-bar' }, el('span', { class: 'bar-fill', style: 'width:' + Math.max(0, c.value / max * 100) + '%;background:var(--brackish)' })),
+          el('span', { class: 'cat-share' }, Math.round(c.value / total * 100) + '%'),
+          el('span', { class: 'cat-total' }, fmtUSD(c.value, { minF: 0, maxF: 0 })),
+          el('span', { class: 'cat-delta' }, c.delta)
+        ], function () {
+          var its = groupBy(c.items, function (l) { return l.normalized_name; });
+          var top = Object.keys(its).map(function (k) { return { name: k, n: its[k].length, t: sum(its[k], function (l) { return l.line_total; }) }; })
+            .sort(function (a, b) { return b.t - a.t; }).slice(0, 10);
+          return el('table', { class: 'data compact' }, [
+            el('thead', null, el('tr', null, [el('th', null, 'Item'), el('th', { class: 'num' }, 'Bought'), el('th', { class: 'num' }, 'Spent')])),
+            el('tbody', null, top.map(function (i) {
+              return el('tr', null, [el('td', null, itemLink(i.name)), el('td', { class: 'num' }, String(i.n)), el('td', { class: 'num' }, fmtUSD(i.t))]);
+            }))
+          ]);
+        });
+      })) : emptyNote('No receipts in this period.')
     ]);
-    if (!rows.length) {
-      wrap.appendChild(el('div', { class: 'empty' }, [
-        el('div', { class: 'empty-title' }, 'No categories yet'),
-        el('div', { class: 'empty-body' }, 'Upload a receipt to populate.')
-      ]));
-      return wrap;
-    }
-    rows.forEach(function (c) {
-      // Top items in this category
-      var byItem = {};
-      c.items.forEach(function (li) {
-        var n = li.normalized_name || li.raw_name;
-        if (!byItem[n]) byItem[n] = { name: n, count: 0, total: 0 };
-        byItem[n].count += 1;
-        byItem[n].total += li.line_total;
-      });
-      var topItems = Object.keys(byItem).map(function (k) { return byItem[k]; })
-        .sort(function (a, b) { return b.total - a.total; }).slice(0, 8);
-
-      wrap.appendChild(el('div', { class: 'card' }, [
-        el('div', { class: 'card-header' }, [
-          el('div', null, [
-            el('div', { class: 'card-title' }, c.name),
-            el('div', { class: 'card-sub' }, fmtUSD(c.total) + ' · ' + c.count + ' line items')
-          ])
-        ]),
-        el('table', { class: 'data' }, [
-          el('thead', null, el('tr', null, [
-            el('th', null, 'Item'), el('th', { class: 'num' }, 'Count'), el('th', { class: 'num' }, 'Total')
-          ])),
-          el('tbody', null, topItems.map(function (i) {
-            return el('tr', null, [
-              el('td', null, i.name),
-              el('td', { class: 'num' }, String(i.count)),
-              el('td', { class: 'num' }, fmtUSD(i.total))
-            ]);
-          }))
-        ])
-      ]));
-    });
-    return wrap;
   }
 
-  // ----- Items view ---------------------------------------------------------
+  // Native <details> whose body is built the first time it opens.
+  function disclosure(cls, key, summary, build, open) {
+    var d = el('details', { class: 'fold ' + cls }, el('summary', null, summary));
+    var built = false;
+    function fill() { if (!built) { built = true; d.appendChild(el('div', { class: 'fold-body' }, build())); } }
+    d.addEventListener('toggle', function () { if (d.open) fill(); });
+    if (open) { fill(); d.open = true; }
+    return d;
+  }
+
+  // ----- Items --------------------------------------------------------------
+  function openItem(name) {
+    state.itemQuery = name;
+    state.itemScope = 'all';
+    state.openItem = name;
+    setView('items');
+  }
+
   function renderItems() {
     var items = getLineItems();
-    var byItem = aggregateByItem(items);
-    var allRows = Object.keys(byItem).map(function (k) { return byItem[k]; })
-      .sort(function (a, b) { return b.totalSpent - a.totalSpent; });
+    var groups = groupBy(items, function (l) { return l.normalized_name || '(unnamed)'; });
+    var all = Object.keys(groups).map(function (n) {
+      var lines = groups[n].slice().sort(byDate);
+      var priced = lines.filter(function (l) { return priceFor(l) > 0.001; });
+      var last = priced[priced.length - 1];
+      return {
+        name: n, category: lines[0].category, lines: lines, last: last,
+        times: Object.keys(groupBy(lines, function (l) { return l.receipt_id; })).length,
+        spent: sum(lines, function (l) { return l.line_total; }),
+        lastDate: parseDate(lines[lines.length - 1].date) || new Date(0)
+      };
+    });
+    var limit = 50;
+    var search = el('input', { type: 'text', id: 'item-search', placeholder: 'Search items', 'aria-label': 'Search items', value: state.itemQuery || '' });
+    var sort = el('select', { 'aria-label': 'Sort by' }, [['spent', 'Most spent'], ['times', 'Most often'], ['recent', 'Most recent'], ['name', 'A to Z']].map(function (o) {
+      return el('option', { value: o[0] }, o[1]);
+    }));
+    sort.value = state.itemSort;
+    var scopeWrap = el('div'), list = el('section', { class: 'card flush' }), count = el('div', { class: 'view-sub' });
 
-    var searchInput = el('input', { type: 'text', placeholder: 'Search items…', style: 'width:240px;' });
-    var tableWrap = el('div');
-
-    function renderTable() {
-      clearNode(tableWrap);
-      var q = (searchInput.value || '').toLowerCase().trim();
-      var filtered = !q ? allRows : allRows.filter(function (r) {
-        return r.name.toLowerCase().indexOf(q) >= 0 || (r.category || '').toLowerCase().indexOf(q) >= 0;
+    function draw() {
+      clearNode(scopeWrap);
+      scopeWrap.appendChild(segmented([{ value: 'staples', label: 'Staples' }, { value: 'all', label: 'All' }], state.itemScope, function (v) {
+        state.itemScope = v; limit = 50; draw();
+      }, 'Which items'));
+      var q = (state.itemQuery || '').toLowerCase().trim();
+      var rows = all.filter(function (r) {
+        return (state.itemScope === 'all' || r.times >= STAPLE_MIN) &&
+          (!q || r.name.toLowerCase().indexOf(q) >= 0 || r.category.toLowerCase().indexOf(q) >= 0);
       });
-      if (!filtered.length) {
-        tableWrap.appendChild(el('div', { class: 'empty-body', style: 'padding:30px 0;' }, 'No items match.'));
+      rows.sort({
+        spent: function (a, b) { return b.spent - a.spent; }, times: function (a, b) { return b.times - a.times; },
+        recent: function (a, b) { return b.lastDate - a.lastDate; }, name: function (a, b) { return a.name.localeCompare(b.name); }
+      }[state.itemSort]);
+      count.textContent = rows.length + ' of ' + all.length + ' items' + (state.itemScope === 'staples' ? ', bought on ' + STAPLE_MIN + ' or more trips' : '');
+      clearNode(list);
+      if (!rows.length) {
+        list.appendChild(el('div', { class: 'empty-body', style: 'padding:30px 20px;' }, state.itemScope === 'staples' ? 'No staples match. Try All.' : 'No items match.'));
         return;
       }
-      var unitLabel = state.pricingMode === 'unit' ? 'per unit' : 'per package';
-      var COLS = 9;
-      var table = el('table', { class: 'data expandable-table' });
-      table.appendChild(el('thead', null, el('tr', null, [
-        el('th', null, 'Item'),
-        el('th', null, 'Category'),
-        el('th', { class: 'num' }, 'Count'),
-        el('th', { class: 'num' }, 'Total spent'),
-        el('th', { class: 'num' }, 'Avg ' + unitLabel),
-        el('th', { class: 'num' }, 'Min'),
-        el('th', { class: 'num' }, 'Max'),
-        el('th', null, 'Stores'),
-        el('th', null, 'Last bought')
-      ])));
-      var tbody = el('tbody');
-      filtered.forEach(function (e) {
-        var pair = expandableRow(e, COLS, [
-          el('td', null, e.name),
-          el('td', null, el('span', { class: 'pill' }, e.category)),
-          el('td', { class: 'num' }, String(e.count)),
-          el('td', { class: 'num' }, fmtUSD(e.totalSpent)),
-          el('td', { class: 'num' }, fmtUSD(e.avgPrice, { maxF: 3 })),
-          el('td', { class: 'num' }, fmtUSD(e.minPrice, { maxF: 3 })),
-          el('td', { class: 'num' }, fmtUSD(e.maxPrice, { maxF: 3 })),
-          el('td', null, Object.keys(e.stores).join(', ')),
-          el('td', null, e.lastDate ? fmtDate(e.lastDate) : '—')
-        ], renderTable);
-        tbody.appendChild(pair[0]);
-        if (pair[1]) tbody.appendChild(pair[1]);
+      rows.slice(0, limit).forEach(function (r) {
+        list.appendChild(disclosure('item', r.name, [
+          el('span', { class: 'item-name' }, [r.name, el('small', null, r.category + ' · ' + plural(r.times, 'trip') + ' · last ' + shortDate(r.lastDate))]),
+          el('span', { class: 'item-price' }, [r.last ? priceText(priceFor(r.last), unitClass(r.last.unit)) : '—', el('small', null, 'last price')]),
+          el('span', { class: 'item-price' }, [fmtUSD(r.spent), el('small', null, 'total')])
+        ], function () { return itemDetail(r); }, state.openItem === r.name));
       });
-      table.appendChild(tbody);
-      tableWrap.appendChild(table);
+      state.openItem = null;
+      if (rows.length > limit) list.appendChild(el('button', { type: 'button', class: 'more', onClick: function () { limit += 100; draw(); } }, 'Show more (' + (rows.length - limit) + ' left)'));
     }
-    searchInput.addEventListener('input', renderTable);
-
-    var wrap = el('div', null, [
+    search.addEventListener('input', function () { state.itemQuery = search.value; limit = 50; draw(); });
+    sort.addEventListener('change', function () { state.itemSort = sort.value; draw(); });
+    draw();
+    return el('div', null, [
       el('div', { class: 'view-header' }, [
-        el('div', null, [
-          el('div', { class: 'view-eyebrow' }, 'Detail'),
-          el('div', { class: 'view-title' }, 'Items'),
-          el('div', { class: 'view-sub' }, 'Every distinct item you\'ve bought, normalized across stores. Search to find a specific SKU.')
-        ]),
-        el('div', { class: 'view-controls' }, [searchInput, pricingToggle()])
+        el('div', null, [el('h1', { class: 'view-title' }, 'Items'), count]),
+        el('div', { class: 'view-controls' }, [search, sort, scopeWrap])
       ]),
-      el('div', { class: 'card' }, [tableWrap])
+      list
     ]);
-    setTimeout(renderTable, 0);
-    return wrap;
   }
 
-  // ----- Receipts view ------------------------------------------------------
-  function renderReceipts() {
-    var receipts = (state.data.receipts || []).slice().sort(function (a, b) {
-      return parseDate(b.date) - parseDate(a.date);
-    });
-    var allItems = state.data.lineitems || [];
-    var byReceipt = {};
-    allItems.forEach(function (li) {
-      if (!byReceipt[li.receipt_id]) byReceipt[li.receipt_id] = [];
-      byReceipt[li.receipt_id].push(li);
-    });
-    var flagsByRow = {};
-    (state.data.flaggedrows || []).forEach(function (f) {
-      if (!f.resolved_at) flagsByRow[f.row_id] = f;
-    });
-
-    var wrap = el('div', null, [
-      el('div', { class: 'view-header' }, [
-        el('div', null, [
-          el('div', { class: 'view-eyebrow' }, 'Detail'),
-          el('div', { class: 'view-title' }, 'Receipts'),
-          el('div', { class: 'view-sub' }, 'Most recent first. Click flag on any line to mark for review — it writes back to the FlaggedRows tab in your Sheet.')
-        ])
+  function itemDetail(r) {
+    var series = priceSeries(r.lines);
+    var units = groupBy(series, function (s) { return s.unit; });
+    var charts = Object.keys(units).filter(function (u) { return units[u].some(function (s) { return s.points.length > 1; }); })
+      .map(function (u) { return priceChart(units[u], u); });
+    return el('div', null, charts.concat([
+      series.some(function (s) { return s.byWeight; }) ? el('p', { class: 'card-foot' }, 'This is priced by weight, so the pack price changes from trip to trip.') : null,
+      el('table', { class: 'data compact' }, [
+        el('thead', null, el('tr', null, [el('th', null, 'Date'), el('th', null, 'Store'), el('th', { class: 'num' }, 'Qty'), el('th', { class: 'num' }, 'Price'), el('th', { class: 'num' }, 'Paid')])),
+        el('tbody', null, r.lines.slice().reverse().map(function (l) {
+          var lb = unitClass(l.unit) === 'lb';
+          return el('tr', null, [
+            el('td', null, fmtDate(l.date)), el('td', null, l.store),
+            el('td', { class: 'num' }, fmtNum(l.qty) + (lb ? ' lb' : '')),
+            el('td', { class: 'num' }, l.line_total <= 0 ? 'Free' : priceText(priceFor(l), unitClass(l.unit))),
+            el('td', { class: 'num' }, fmtUSD(l.line_total))
+          ]);
+        }))
       ])
+    ]));
+  }
+
+  // Price over time, one line per store.
+  function priceChart(series, unit) {
+    var W = window.innerWidth < 700 ? 330 : 720, H = 190, L = 46, R = 74, T = 14, B = 26;
+    var pts = series.reduce(function (a, s) { return a.concat(s.points); }, []);
+    var prices = pts.map(function (p) { return p.price; });
+    var times = pts.map(function (p) { return parseDate(p.date).getTime(); });
+    var lo = Math.min.apply(null, prices), hi = Math.max.apply(null, prices);
+    var pad = (hi - lo) * 0.2 || hi * 0.15;
+    lo = Math.max(0, lo - pad); hi += pad;
+    var t0 = Math.min.apply(null, times), t1 = Math.max.apply(null, times);
+    var x = function (t) { return L + (t - t0) / (t1 - t0 || 1) * (W - L - R); };
+    var y = function (p) { return T + (hi - p) / (hi - lo) * (H - T - B); };
+    var kids = [];
+    [lo, (lo + hi) / 2, hi].forEach(function (v) {
+      kids.push(svg('line', { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: 'var(--rule)' }));
+      kids.push(svg('text', { x: L - 8, y: y(v) + 4, 'text-anchor': 'end' }, [fmtUSD(v)]));
+    });
+    kids.push(svg('text', { x: L, y: H - 6 }, [shortDate(new Date(t0))]));
+    kids.push(svg('text', { x: W - R, y: H - 6, 'text-anchor': 'end' }, [shortDate(new Date(t1))]));
+    var used = [];
+    series.forEach(function (s) {
+      var xy = s.points.map(function (p) { return [x(parseDate(p.date).getTime()), y(p.price)]; });
+      kids.push(svg('polyline', { points: xy.map(function (p) { return p.join(','); }).join(' '), fill: 'none', stroke: storeColor(s.store), 'stroke-width': 2, 'stroke-linejoin': 'round' }));
+      s.points.forEach(function (p, i) {
+        kids.push(svg('circle', { cx: xy[i][0], cy: xy[i][1], r: 4, fill: storeColor(s.store), stroke: 'var(--parchment)', 'stroke-width': 2 }, [
+          svg('title', {}, [s.store + ', ' + fmtDate(p.date) + ': ' + priceText(p.price, unit)])
+        ]));
+      });
+      var end = xy[xy.length - 1], ly = end[1] + 4;
+      while (used.some(function (u) { return Math.abs(u - ly) < 14; })) ly += 14;
+      used.push(ly);
+      kids.push(svg('text', { x: W - R + 8, y: ly, class: 'end-label' }, [s.store]));
+    });
+    return el('div', { class: 'price-chart' }, [
+      el('div', { class: 'card-sub' }, unit === 'lb' ? 'Price per pound' : 'Price per pack or piece'),
+      svg('svg', { viewBox: '0 0 ' + W + ' ' + H, role: 'img', 'aria-label': 'Price history, listed in the table below' }, kids)
     ]);
-    if (!receipts.length) {
-      wrap.appendChild(el('div', { class: 'empty' }, [
-        el('div', { class: 'empty-title' }, 'No receipts yet'),
-        el('div', { class: 'empty-body' }, 'Drop a receipt photo into your Claude chat to ingest your first trip.')
-      ]));
-      return wrap;
-    }
-    receipts.forEach(function (r) {
-      var lis = (byReceipt[r.id] || []).slice();
-      var card = el('div', { class: 'receipt-card' }, [
-        el('div', { class: 'receipt-head' }, [
-          el('div', null, [
-            el('div', { class: 'receipt-store' }, r.store || 'Unknown store'),
-            el('div', { class: 'receipt-date' }, fmtDate(r.date) + (r.notes ? ' · ' + r.notes : ''))
-          ]),
-          el('div', { class: 'receipt-total' }, fmtUSD(r.total))
-        ]),
-        el('table', { class: 'data' }, [
-          el('thead', null, el('tr', null, [
-            el('th', null, 'Item'),
-            el('th', null, 'Category'),
-            el('th', { class: 'num' }, 'Qty'),
-            el('th', { class: 'num' }, 'Unit $'),
-            el('th', { class: 'num' }, 'Line $'),
-            el('th', null, '')
-          ])),
-          el('tbody', null, lis.map(function (li) {
-            var flagged = !!flagsByRow[li.id];
-            var flagBtn = el('button', { class: 'flag-btn' + (flagged ? ' flagged' : ''), onClick: function () {
-              if (flagged) return;
-              flagBtn.disabled = true;
-              postOp('flagRow', { table: 'LineItems', row_id: li.id, reason: 'flagged from dashboard' })
-                .then(function () {
-                  flagBtn.classList.add('flagged');
-                  flagBtn.textContent = 'flagged';
-                  toast('Flagged for review.', 'success');
-                })
-                .catch(function (err) {
-                  flagBtn.disabled = false;
-                  toast('Flag failed: ' + err.message, 'error');
-                });
-            } }, flagged ? 'flagged' : 'flag');
+  }
+
+  // ----- Receipts -----------------------------------------------------------
+  function renderReceipts() {
+    var receipts = (state.data.receipts || []).slice().sort(function (a, b) { return byDate(b, a); });
+    var lines = groupBy(getLineItems(), function (l) { return l.receipt_id; });
+    var flags = {};
+    (state.data.flaggedrows || []).forEach(function (f) { if (!f.resolved_at) flags[f.row_id] = true; });
+    var months = groupBy(receipts, function (r) { return weekdayKey(r.date).slice(0, 7); });
+    return el('div', null, [
+      viewHeader('Receipts', 'Open one to see its items. Flag a line to mark it for review in your Sheet.')
+    ].concat(Object.keys(months).sort().reverse().map(function (m) {
+      var rs = months[m];
+      return el('section', { class: 'card flush' }, [
+        el('div', { class: 'month-head' }, [
+          el('h2', { class: 'card-title' }, parseDate(m + '-01').toLocaleDateString(undefined, { month: 'long', year: 'numeric' })),
+          el('span', null, plural(rs.length, 'receipt') + ', ' + fmtUSD(sum(rs, function (r) { return Number(r.total) || 0; })))
+        ])
+      ].concat(rs.map(function (r) { return receiptRow(r, lines[r.id] || [], flags); })));
+    })));
+  }
+
+  function receiptRow(r, lines, flags) {
+    var itemSum = sum(lines, function (l) { return l.line_total; });
+    var off = Math.min(Math.abs(itemSum - Number(r.subtotal)), Math.abs(itemSum - Number(r.total)));
+    return disclosure('receipt', r.id, [
+      el('i', { class: 'store-dot', style: 'background:' + storeColor(r.store) }),
+      el('span', { class: 'item-name' }, [r.store || 'Unknown store', el('small', null, shortDate(r.date) + ' · ' + plural(lines.length, 'line'))]),
+      off > 1 ? el('span', { class: 'pill warning' }, 'Check total') : null,
+      el('span', { class: 'item-price' }, fmtUSD(r.total))
+    ], function () {
+      return el('div', null, [
+        r.notes ? el('p', { class: 'card-foot' }, r.notes) : null,
+        off > 1 ? el('p', { class: 'card-foot' }, 'The items add up to ' + fmtUSD(itemSum) + ', but the receipt subtotal is ' + fmtUSD(r.subtotal) + '.') : null,
+        el('table', { class: 'data compact' }, [
+          el('thead', null, el('tr', null, [el('th', null, 'Item'), el('th', { class: 'num' }, 'Qty'), el('th', { class: 'num' }, 'Paid'), el('th', null, '')])),
+          el('tbody', null, lines.map(function (l) {
             return el('tr', null, [
-              el('td', null, [
-                el('div', null, li.normalized_name || li.raw_name),
-                el('div', { style: 'font-size:10px;color:var(--warm-stone);letter-spacing:0.04em;' }, li.raw_name && li.normalized_name && li.raw_name !== li.normalized_name ? li.raw_name : '')
-              ]),
-              el('td', null, el('span', { class: 'pill' }, li.category || 'Other')),
-              el('td', { class: 'num' }, fmtNum(li.qty, 2) + (li.unit ? ' ' + li.unit : '')),
-              el('td', { class: 'num' }, fmtUSD(li.unit_price, { maxF: 3 })),
-              el('td', { class: 'num' }, fmtUSD(li.line_total)),
-              el('td', null, flagBtn)
+              el('td', null, [itemLink(l.normalized_name), l.raw_name !== l.normalized_name ? el('small', { class: 'raw' }, l.raw_name) : null]),
+              el('td', { class: 'num' }, fmtNum(l.qty) + (unitClass(l.unit) === 'lb' ? ' lb' : '')),
+              el('td', { class: 'num' }, fmtUSD(l.line_total)),
+              el('td', { class: 'num' }, flagButton(l, flags))
             ]);
           }))
         ])
       ]);
-      wrap.appendChild(card);
     });
-    return wrap;
+  }
+
+  function flagButton(li, flags) {
+    var btn = el('button', { type: 'button', class: 'flag-btn' + (flags[li.id] ? ' flagged' : ''), onClick: function () {
+      if (flags[li.id]) return;
+      btn.disabled = true;
+      postOp('flagRow', { table: 'LineItems', row_id: li.id, reason: 'flagged from dashboard' })
+        .then(function () {
+          flags[li.id] = true;
+          btn.disabled = false;
+          btn.classList.add('flagged');
+          btn.textContent = 'Flagged';
+          toast('Flagged for review.', 'success');
+        })
+        .catch(function (err) {
+          btn.disabled = false;
+          toast('Flag failed: ' + err.message, 'error');
+        });
+    } }, flags[li.id] ? 'Flagged' : 'Flag');
+    return btn;
   }
 
   // ----- Boot ---------------------------------------------------------------
@@ -1160,10 +1039,11 @@
     // Sidebar wiring
     $$('.nav-link').forEach(function (n) {
       n.addEventListener('click', function () {
-        if (n.dataset.view === 'sync') openSyncModal();
-        else setView(n.dataset.view);
+        if (n.dataset.view === 'items') { state.itemQuery = ''; state.itemScope = 'staples'; }
+        setView(n.dataset.view);
       });
     });
+    $('#sync-meta').addEventListener('click', openSyncModal);
     $('#pull-btn').addEventListener('click', function () { pull(); });
 
     setView('dashboard');
